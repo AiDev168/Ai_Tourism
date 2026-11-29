@@ -15,7 +15,7 @@ from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts/ops"))
 
-from check_rahgard_v2_ledger import check_current_snapshot  # noqa: E402
+from check_rahgard_v2_ledger import CURRENT_TARGET_NUMBERS, check_current_snapshot  # noqa: E402
 from capture_rahgard_0023_backup import MAX_ENCRYPTED_BYTES, REMOTE, _private_paths  # noqa: E402
 from rehearse_rahgard_v2_migrations import (  # noqa: E402
     assert_catalog_preserved,
@@ -43,7 +43,9 @@ def test_current_0023_snapshot_matches_exact_historical_ledger_and_pending_sql()
         "0025_owner_control_center",
         "0026_platform_reviewer_mfa",
         "0027_server_ai_provider_admin",
+        "0028_server_ai_provider_actor_context",
     ]
+    assert CURRENT_TARGET_NUMBERS == (24, 25, 26, 27, 28)
     assert all(len(item["sha256"]) == 64 for item in report["pending"])
 
 
@@ -178,6 +180,43 @@ def test_0027_provider_migration_guard_requires_all_prior_and_current_hashes():
     with pytest.raises(ValueError, match="Missing guarded migration input"):
         render_guard_inputs(source, {key: value for key, value in values.items()
                                      if key != "RAHGARD_PILOT_MIGRATION_0027_SHA256"})
+
+
+def test_0028_actor_context_migration_guard_binds_0027_and_current_checksum():
+    source = (ROOT / "engineering/pilot/sql/028_server_ai_provider_actor_context.sql").read_bytes()
+    values = {
+        "RAHGARD_PILOT_DATABASE_MARKER": "a" * 32,
+        "RAHGARD_PILOT_MIGRATION_0027_SHA256": "b" * 64,
+        "RAHGARD_PILOT_MIGRATION_0028_SHA256": "c" * 64,
+    }
+    rendered = render_guard_inputs(source, values)
+    assert b"\\getenv " not in rendered
+    assert b"RAHGARD_PILOT_MIGRATION_0028_SHA256" not in rendered
+    with pytest.raises(ValueError, match="Missing guarded migration input"):
+        render_guard_inputs(source, {key: value for key, value in values.items()
+                                     if key != "RAHGARD_PILOT_MIGRATION_0027_SHA256"})
+
+
+def test_live_024_028_executor_is_fail_closed_and_never_reinitializes_database():
+    source = (ROOT / "deploy/staging/upgrade-024-028.sh").read_text(encoding="utf-8")
+    for migration_id in (
+        "0024_partner_review_audit_actions", "0025_owner_control_center",
+        "0026_platform_reviewer_mfa", "0027_server_ai_provider_admin",
+        "0028_server_ai_provider_actor_context",
+    ):
+        assert migration_id in source
+    for required_gate in (
+        "OFFHOST_COPY_VERIFIED", "EXACT_BACKUP_RESTORED_AND_0024_0028_REHEARSED",
+        "OWNER_APPROVED_T01_MIGRATION_024_028", "sha256sum --check",
+        "Backup HMAC verification failed", "findmnt -T /dev/shm",
+        "ALREADY_APPLIED", "no migration SQL replayed", "NOCREATEROLE", "NOBYPASSRLS",
+        "Critical application row counts changed during migration",
+        "Application-role provider/admin capability permission contract failed",
+    ):
+        assert required_gate in source
+    assert "docker compose down -v" not in source
+    assert "drop database" not in source.lower()
+    assert "initialize-db.sh" not in source
 
 
 def test_catalog_comparison_allows_only_additive_constraints_indexes_and_foreign_keys():

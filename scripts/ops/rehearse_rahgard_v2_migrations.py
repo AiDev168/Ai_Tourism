@@ -434,6 +434,7 @@ def rehearse(args: argparse.Namespace) -> dict:
             "RAHGARD_PILOT_MIGRATION_0025_SHA256": recorded_hashes["0025_owner_control_center"],
             "RAHGARD_PILOT_MIGRATION_0026_SHA256": recorded_hashes["0026_platform_reviewer_mfa"],
             "RAHGARD_PILOT_MIGRATION_0027_SHA256": recorded_hashes["0027_server_ai_provider_admin"],
+            "RAHGARD_PILOT_MIGRATION_0028_SHA256": recorded_hashes["0028_server_ai_provider_actor_context"],
         }
         elapsed = {}
         for position, number in enumerate(target_numbers):
@@ -486,9 +487,18 @@ def rehearse(args: argparse.Namespace) -> dict:
                 require(len(probe) > 0, "0027 source guard returned no predicates")
                 failures = [f"guard_{i}" for i, value in enumerate(probe) if value != "t"]
                 require(not failures, "0027 source guard predicate failed: " + ", ".join(failures))
+            if number == 28:
+                # Migration 0028 must run as the same restricted non-login owner
+                # which owns the 0027 SECURITY DEFINER functions. Grant only the
+                # catalog/marker access needed for its guard and ledger insert.
+                sql(container, """
+                    GRANT USAGE ON SCHEMA system,partner,public TO rahgard_pilot_ddl_owner;
+                    GRANT SELECT,INSERT ON system.schema_migrations TO rahgard_pilot_ddl_owner;
+                    GRANT SELECT ON public.rahgard_private_pilot_marker TO rahgard_pilot_ddl_owner;
+                """)
             try:
                 migration_input = source_for_psql
-                if number == 27:
+                if number in (27, 28):
                     migration_input = b"SET ROLE rahgard_pilot_ddl_owner;\n" + source_for_psql + b"\nRESET ROLE;\n"
                 run(
                     "docker", "exec", "-i",
@@ -499,7 +509,7 @@ def rehearse(args: argparse.Namespace) -> dict:
                 # which intentionally omits raw PostgreSQL stderr/row data.
                 raise RuntimeError(f"{identity} application failed: {error}") from None
             finally:
-                if number == 27:
+                if number in (27, 28):
                     sql(container, """
                         REVOKE INSERT,SELECT ON system.schema_migrations FROM rahgard_pilot_ddl_owner;
                         REVOKE SELECT ON public.rahgard_private_pilot_marker FROM rahgard_pilot_ddl_owner;
@@ -534,8 +544,18 @@ def rehearse(args: argparse.Namespace) -> dict:
         if current_0023:
             require(sql(container, """
                 SELECT
-                  (SELECT count(*)=26 FROM system.schema_migrations)
-                  AND (SELECT max(migration_id)='0027_server_ai_provider_admin' FROM system.schema_migrations)
+                  (SELECT count(*)=27 FROM system.schema_migrations)
+                  AND (SELECT max(migration_id)='0028_server_ai_provider_actor_context' FROM system.schema_migrations)
+                  AND has_function_privilege('ai_tourism_app','partner.current_actor_id()','EXECUTE')
+                  AND has_function_privilege('ai_tourism_app','identity.has_platform_admin_capability(uuid)','EXECUTE')
+                  AND has_function_privilege('rahgard_pilot_ddl_owner','partner.current_actor_id()','EXECUTE')
+                  AND has_function_privilege('rahgard_pilot_ddl_owner','identity.has_platform_admin_capability(uuid)','EXECUTE')
+                  AND NOT EXISTS (
+                    SELECT 1 FROM pg_proc p,LATERAL aclexplode(COALESCE(p.proacl,acldefault('f',p.proowner))) acl
+                    WHERE p.oid='partner.current_actor_id()'::regprocedure AND acl.grantee=0 AND acl.privilege_type='EXECUTE')
+                  AND NOT EXISTS (
+                    SELECT 1 FROM pg_proc p,LATERAL aclexplode(COALESCE(p.proacl,acldefault('f',p.proowner))) acl
+                    WHERE p.oid='identity.has_platform_admin_capability(uuid)'::regprocedure AND acl.grantee=0 AND acl.privilege_type='EXECUTE')
                   AND (SELECT bool_and(relrowsecurity) FROM pg_class WHERE oid IN (
                     'identity.platform_admin_mfa'::regclass,
                     'identity.platform_admin_step_up'::regclass,
@@ -555,7 +575,15 @@ def rehearse(args: argparse.Namespace) -> dict:
                   AND (SELECT count(*)=0 FROM identity.platform_admin_mfa)
                   AND (SELECT count(*)=0 FROM identity.platform_admin_step_up)
                   AND (SELECT count(*)=0 FROM identity.platform_admin_mfa_events)
-            """) == "t", "0024-0026 ledger, reviewer privileges, audit or MFA RLS assertions failed")
+            """) == "t", "0024-0028 ledger, reviewer privileges, audit, MFA RLS or actor-context assertions failed")
+            require(sql(container, """
+                SET ROLE ai_tourism_app;
+                SET app.actor_id='00000000-0000-0000-0000-000000000000';
+                SELECT partner.has_platform_capability('00000000-0000-0000-0000-000000000000','admin_overview_read') IS FALSE
+                  AND identity.has_catalogue_review_capability('00000000-0000-0000-0000-000000000000','candidate_review') IS FALSE
+                  AND identity.has_ai_provider_admin_capability('00000000-0000-0000-0000-000000000000') IS FALSE;
+                RESET ROLE;
+            """) == "t", "Application-role admin capability query failed or raised a permission error")
             require(sql(container, """
                 SELECT
                   (SELECT count(*)=7 AND bool_and(relrowsecurity) FROM pg_class WHERE oid IN (

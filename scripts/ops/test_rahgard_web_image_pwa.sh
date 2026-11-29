@@ -86,6 +86,12 @@ done
 if docker exec "$probe" wget -q -O /dev/null http://127.0.0.1:8080/assets/rahgard-missing-regression.js >/dev/null 2>&1; then
   echo 'Missing asset unexpectedly returned success; SPA fallback could conceal broken assets.' >&2; exit 3
 fi
+for restricted_path in /api/v1/auth/otp/challenges /api/v1/auth/debug /api/v1/auth/local-owner/login; do
+  restricted_headers=$(headers "$restricted_path" 2>&1 || true)
+  grep -Eq 'HTTP/[0-9.]+ 404([[:space:]]|$)' <<<"$restricted_headers" || {
+    echo 'A restricted auth route escaped the Web proxy deny rules.' >&2; exit 3;
+  }
+done
 
-printf 'PWA_IMAGE_PASS image=%s id=%s worker=nginx mode=readable root=200 manifest=200 service_worker=200 hashed_js_css=200 mime=pass missing_asset=404\n' \
+printf 'PWA_IMAGE_PASS image=%s id=%s worker=nginx mode=readable root=200 manifest=200 service_worker=200 hashed_js_css=200 restricted_auth=404 mime=pass missing_asset=404\n' \
   "$image" "$image_id"

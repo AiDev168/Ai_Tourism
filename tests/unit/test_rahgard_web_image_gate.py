@@ -28,6 +28,10 @@ def test_web_pwa_gate_checks_unprivileged_nginx_read_and_all_essential_responses
     assert "hashed JS and CSS assets" in gate
     assert "wrong content type" in gate
     assert "missing_asset=404" in gate
+    assert "restricted_auth=404" in gate
+    web = (ROOT / "deploy/staging/nginx-web.conf").read_text(encoding="utf-8")
+    assert "location ^~ /api/v1/auth/otp/" in web
+    assert "location ^~ /api/v1/auth/local-owner/" in web
     assert "--network none" in gate
     assert "--add-host api:127.0.0.1" in gate
     assert "PortBindings" not in gate
