@@ -170,6 +170,7 @@ def test_remote_chat_adapter_allows_only_explicit_loopback_http_transport():
     result = asyncio.run(permitted.invoke(ChatRequest(locale="fa-IR", text="آزمون محلی")))
     assert result.reply == "پاسخ آزمایشی"
     assert len(calls) == 1
+    assert json.loads(calls[0].content)["response_format"]["json_schema"]["name"] == "rahgard_traveler_turn"
 
     for endpoint, port, environment in (
         ("http://example.invalid:1234/v1/chat/completions", 1234, "test"),
@@ -185,6 +186,34 @@ def test_remote_chat_adapter_allows_only_explicit_loopback_http_transport():
         with pytest.raises(AiCapabilityUnavailable):
             asyncio.run(rejected.invoke(ChatRequest(locale="fa-IR", text="must not send")))
     assert len(calls) == 1
+
+
+def test_remote_loopback_itinerary_route_uses_the_same_strict_day_schema():
+    captured = []
+
+    def handler(request):
+        captured.append(json.loads(request.content))
+        itinerary = {"status": "provisional_unverified", "days": [
+            {"day_number": n, "stops": [{"name": f"Suggestion {n}", "role": "model_proposed"}]}
+            for n in (1, 2, 3)
+        ]}
+        return httpx.Response(200, json={"choices": [{"finish_reason": "stop", "message": {
+            "content": json.dumps({"reply": "Draft", "provisional_itinerary": itinerary}),
+        }}]})
+
+    permitted = RemoteChatAdapter(
+        enabled=True, environment="test", endpoint="http://127.0.0.1:1234/v1/chat/completions",
+        model="loaded-local-model", token=SecretStr("local-only-test-token"),
+        loopback_http_port=1234, transport=httpx.MockTransport(handler),
+    )
+    result = asyncio.run(permitted.invoke(ChatRequest(
+        locale="fa-IR", text="Generate a plan", provisional_itinerary_days=3,
+    )))
+    assert len(result.provisional_itinerary.days) == 3
+    assert captured[0]["response_format"]["json_schema"]["name"] == "rahgard_provisional_itinerary"
+    schema = captured[0]["response_format"]["json_schema"]["schema"]
+    day_schema = schema["properties"]["provisional_itinerary"]["properties"]["days"]
+    assert [day["properties"]["day_number"]["enum"] for day in day_schema["prefixItems"]] == [[1], [2], [3]]
 
 
 def test_explicit_local_pilot_chat_profile_requires_secure_authenticated_loopback():
@@ -537,13 +566,13 @@ def test_real_control_chars_and_escaped_backslashes_do_not_enter_candidate(unsaf
 
 
 
-@pytest.mark.parametrize("content", [
-    '{"reply":',
-    '```python\nprint("bad")\n```',
-    "\0",
-    "x" * 2001,
+@pytest.mark.parametrize(("content", "expected_calls"), [
+    ('{"reply":', 2),
+    ('```python\nprint("bad")\n```', 1),
+    ("\0", 2),
+    ("x" * 2001, 1),
 ])
-def test_malformed_or_overlong_chat_text_is_rejected_without_retry(content):
+def test_malformed_structured_output_gets_only_one_bounded_regeneration(content, expected_calls):
     calls = []
 
     def handler(request):
@@ -555,7 +584,7 @@ def test_malformed_or_overlong_chat_text_is_rejected_without_retry(content):
     with pytest.raises(AiCapabilityUnavailable):
         asyncio.run(adapter(handler).invoke(
             ChatRequest(locale="fa-IR", text="لطفاً کمک کن")))
-    assert len(calls) == 1
+    assert len(calls) == expected_calls
 
 
 def test_additional_trip_hints_are_bounded_and_remain_advisory():

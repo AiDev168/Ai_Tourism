@@ -1,0 +1,65 @@
+﻿{
+    "evidence_kind":  "sanitized_isolated_acceptance",
+    "observed_at_utc":  "2026-11-29",
+    "source_base_sha":  "ec76f89915cca3952ea102cfa1a90e303c148b15",
+    "runtime":  "disposable PostgreSQL 17 + FastAPI + Chromium 157",
+    "provider":  {
+                     "kind":  "lm_studio",
+                     "model":  "qwen3-8b-abliterated",
+                     "route":  "loopback_http",
+                     "logical_calls":  3,
+                     "successful_calls":  3,
+                     "extraction_path":  "llm",
+                     "model_fields":  [
+                                          "origin",
+                                          "destination",
+                                          "duration_days",
+                                          "travelers",
+                                          "budget",
+                                          "interests"
+                                      ]
+                 },
+    "traveler":  {
+                     "correction_turn":  true,
+                     "explicit_manual_edit_preserved":  true,
+                     "confirmed_profile_source":  "traveler_reviewed",
+                     "provisional_itinerary_generated_by_model":  true,
+                     "provisional_status":  "provisional_unverified",
+                     "day_count":  4,
+                     "edited":  true,
+                     "saved":  true,
+                     "reopened_after_fresh_authentication":  true,
+                     "recommendation_status":  "needs_confirmation",
+                     "unresolved_fields":  [
+                                               "destination_resolution"
+                                           ],
+                     "synthetic_catalogue_remained_private":  true
+                 },
+    "company":  {
+                    "eligible_isolated_test_recipients":  2,
+                    "protected_views":  2,
+                    "accepted_as_requested":  true,
+                    "counteroffer":  true,
+                    "traveler_decision":  true,
+                    "decision_survived_reauthentication":  true
+                },
+    "assertions":  {
+                       "overall_status":  "passed",
+                       "no_persistent_database_or_vps_used":  true,
+                       "raw_provider_reply_or_request_text_included":  false,
+                       "account_identifiers_or_secrets_included":  false
+                   },
+    "direct_adapter_generation":  {
+                                      "provider":  "LM Studio local Qwen",
+                                      "requested_day_counts":  [
+                                                                   1,
+                                                                   3,
+                                                                   5,
+                                                                   15
+                                                               ],
+                                      "all_generated_exact_day_counts":  true,
+                                      "all_statuses":  "provisional_unverified",
+                                      "stop_role":  "model_proposed",
+                                      "strict_validation_and_save_boundary":  "unchanged"
+                                  }
+}

@@ -22,6 +22,9 @@ from app.modules.integrations.ai_gateway import AiCapabilityUnavailable
 from app.modules.integrations.chat_adapter import (
     ChatReply,
     ChatRequest,
+    InvalidChatContract,
+    _lm_studio_chat_response_format,
+    _lm_studio_itinerary_response_format,
     _parse_provider_content,
     _provisional_itinerary_system_prompt,
 )
@@ -47,6 +50,10 @@ class ProviderTransportError(RuntimeError):
     pass
 
 
+class ProviderCompletionTruncated(ProviderTransportError):
+    """An upstream token limit ended an otherwise valid chat response."""
+
+
 class ProviderAuthenticationError(ProviderTransportError):
     pass
 
@@ -66,24 +73,6 @@ class ChatProviderConfig:
     capability: str = "chat"
 
 
-_CHAT_REQUIREMENT_FIELDS = {
-    "destination": "string",
-    "origin": "string",
-    "duration_days": "integer",
-    "traveler_count": "integer",
-    "budget_text": "string",
-    "interest": "string",
-    "soft_preference": "string",
-    "relative_start_date": "integer",
-    "travel_start": "string",
-    "travel_end": "string",
-    "hard_constraint": "string",
-    "accessibility": "string",
-    "travel_difficulty": "string",
-    "weather_preference": "string",
-    "local_cuisine": "string",
-}
-
 _TRAVELER_CHAT_SYSTEM_PROMPT = """
 You are Rahgard's structured travel-intake assistant. Read the LATEST user message carefully and return the required JSON object.
 Use only facts explicitly stated in that latest message. Conversation history and reviewed profile are context only; never copy an old value as if it were stated now. Never invent dates, locations, duration, currency, preferences, or safety facts. Use null for every absent or uncertain field and an empty array for ambiguous_requirements unless the current wording genuinely supports multiple explicit locations.
@@ -101,151 +90,6 @@ Field meanings:
 
 Preserve all explicit facts in the message, including facts embedded in conversational or informal phrasing. If a correction is stated in the latest message, extract the corrected value and quote the correction phrase. Ask a concise clarification only for genuinely missing or ambiguous information. Any itinerary must contain only proposed stop names, use role=model_proposed, and be marked provisional_unverified; never claim hours, prices, accessibility, routes, or other unverified facts.
 """.strip()
-
-
-def _lm_studio_chat_response_format() -> dict[str, object]:
-    """Return an explicit LM Studio JSON Schema for the traveler contract.
-
-    The schema names each accepted requirement. A generic object schema caused
-    small local models to invent keys, while the adapter correctly discarded
-    those keys and ultimately turned an otherwise successful inference into a
-    503. Values remain untrusted suggestions and pass the existing evidence
-    and domain validation after parsing.
-    """
-    # Strict structured output must require a decision for every field. A
-    # merely optional object schema allows an empty `requirements` object even
-    # when the current message contains an explicit trip request. Nullable
-    # values make absence explicit without asking the model to invent facts.
-    requirement_properties = {
-        name: {"type": [kind, "null"]} for name, kind in _CHAT_REQUIREMENT_FIELDS.items()
-    }
-    evidence_properties = {
-        name: {"type": ["string", "null"]} for name in _CHAT_REQUIREMENT_FIELDS
-    }
-    nullable_itinerary = {
-        "type": "object",
-        "properties": {
-            "status": {"type": "string", "enum": ["provisional_unverified"]},
-            "days": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "day_number": {"type": "integer"},
-                        "stops": {
-                            "type": "array",
-                            "items": {
-                                "type": "object",
-                                "properties": {
-                                    "name": {"type": "string"},
-                                    "role": {"type": "string", "enum": ["model_proposed"]},
-                                },
-                                "required": ["name", "role"],
-                                "additionalProperties": False,
-                            },
-                        },
-                    },
-                    "required": ["day_number", "stops"],
-                    "additionalProperties": False,
-                },
-            },
-        },
-        "required": ["status", "days"],
-        "additionalProperties": False,
-    }
-    schema = {
-        "type": "object",
-        "properties": {
-            "reply": {"type": "string"},
-            "requirements": {
-                "type": "object",
-                "properties": requirement_properties,
-                "required": list(_CHAT_REQUIREMENT_FIELDS),
-                "additionalProperties": False,
-            },
-            "requirement_evidence": {
-                "type": "object",
-                "properties": evidence_properties,
-                "required": list(_CHAT_REQUIREMENT_FIELDS),
-                "additionalProperties": False,
-            },
-            "ambiguous_requirements": {
-                "type": "object",
-                "properties": {
-                    "origin": {"type": ["array", "null"], "items": {"type": "string"}},
-                    "destination": {"type": ["array", "null"], "items": {"type": "string"}},
-                },
-                "required": ["origin", "destination"],
-                "additionalProperties": False,
-            },
-            "clarification": {"type": ["string", "null"]},
-            "provisional_itinerary": {
-                "anyOf": [nullable_itinerary, {"type": "null"}],
-            },
-        },
-        "required": [
-            "reply", "requirements", "requirement_evidence", "ambiguous_requirements",
-            "clarification", "provisional_itinerary",
-        ],
-        "additionalProperties": False,
-    }
-    return {
-        "type": "json_schema",
-        "json_schema": {"name": "rahgard_traveler_turn", "strict": True, "schema": schema},
-    }
-
-
-def _lm_studio_itinerary_response_format(day_count: int) -> dict[str, object]:
-    """Use a compact output schema for itinerary generation, separate from intake."""
-    day_numbers = list(range(1, day_count + 1))
-    schema = {
-        "type": "object",
-        "properties": {
-            "reply": {"type": "string", "maxLength": 160},
-            "provisional_itinerary": {
-                "type": "object",
-                "properties": {
-                    "status": {"type": "string", "enum": ["provisional_unverified"]},
-                    "days": {
-                        "type": "array",
-                        "minItems": day_count,
-                        "maxItems": day_count,
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "day_number": {"type": "integer", "enum": day_numbers},
-                                "stops": {
-                                    "type": "array",
-                                    "minItems": 1,
-                                    "maxItems": 1,
-                                    "items": {
-                                        "type": "object",
-                                        "properties": {
-                                            "name": {"type": "string", "minLength": 1, "maxLength": 60},
-                                            "role": {"type": "string", "enum": ["model_proposed"]},
-                                        },
-                                        "required": ["name", "role"],
-                                        "additionalProperties": False,
-                                    },
-                                },
-                            },
-                            "required": ["day_number", "stops"],
-                            "additionalProperties": False,
-                        },
-                    },
-                },
-                "required": ["status", "days"],
-                "additionalProperties": False,
-            },
-        },
-        "required": ["reply", "provisional_itinerary"],
-        "additionalProperties": False,
-    }
-    return {
-        "type": "json_schema",
-        "json_schema": {"name": "rahgard_provisional_itinerary", "strict": True, "schema": schema},
-    }
-
 
 class EmbeddingRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
@@ -564,9 +408,14 @@ class OpenAiCompatibleProviderAdapter:
                     "requested_day_count": itinerary_days,
                 }, ensure_ascii=False),
             })
+        base_token_budget = min(self.config.max_tokens, 4096)
+        if itinerary_days is not None:
+            # A short-chat token budget is insufficient for a strict day list.
+            # Keep generation bounded and leave ordinary turns unchanged.
+            base_token_budget = min(4096, max(base_token_budget, 240 + 200 * itinerary_days))
         body: dict[str, object] = {
             "model": self.config.model_id,
-            "max_tokens": min(self.config.max_tokens, 4096),
+            "max_tokens": base_token_budget,
             "temperature": 0,
             "messages": messages,
             "stream": False,
@@ -579,15 +428,45 @@ class OpenAiCompatibleProviderAdapter:
             )
         stage = "request"
         try:
-            response_body = await self._post_json("/chat/completions", body)
-            stage = "provider_response_validation"
-            content = self._chat_text(response_body)
-            stage = "traveler_reply_validation"
-            return _parse_provider_content(
-                content,
-                locale=request.locale,
-                expected_itinerary_days=request.provisional_itinerary_days,
-            )
+            attempts = 2
+            for attempt in range(attempts):
+                attempt_body = dict(body)
+                if attempt:
+                    if itinerary_days is not None:
+                        attempt_body["max_tokens"] = min(4096, max(2400, int(body["max_tokens"]) * 2))
+                        repair_instruction = (
+                            "Regenerate the complete itinerary as one JSON object. The previous "
+                            "response failed the exact schema: include every day in order, one "
+                            "non-empty model_proposed stop per day, no extra keys, and no factual claims."
+                        )
+                    else:
+                        repair_instruction = (
+                            "Regenerate a complete response matching the required JSON schema. "
+                            "For each non-null requirement include exact evidence copied from the current "
+                            "traveler message; omit unsupported values and do not invent facts."
+                        )
+                    attempt_body["messages"] = [*messages, {"role": "system", "content": repair_instruction}]
+                    logger.info("provider.chat.structured_regeneration attempt=2 itinerary=%s", itinerary_days is not None)
+                stage = "provider_response_validation"
+                response_body = await self._post_json("/chat/completions", attempt_body)
+                stage = "traveler_reply_validation"
+                try:
+                    content = self._chat_text(response_body)
+                except ProviderCompletionTruncated:
+                    if itinerary_days is not None and attempt == 0:
+                        continue
+                    raise
+                try:
+                    return _parse_provider_content(
+                        content,
+                        locale=request.locale,
+                        expected_itinerary_days=itinerary_days,
+                    )
+                except InvalidChatContract:
+                    if attempt == 0:
+                        continue
+                    raise
+            raise AiCapabilityUnavailable()
         except Exception as error:
             logger.warning(
                 "provider.chat_unavailable provider_kind=%s stage=%s error_type=%s",
@@ -801,9 +680,12 @@ class OpenAiCompatibleProviderAdapter:
                 raise ValueError
             choice = choices[0]
             # A token-limit finish may contain plausible partial text but can
-            # never satisfy the structured contract. Do not parse it as a
-            # complete assistant turn or trigger an implicit retry.
-            if choice.get("finish_reason") != "stop":
+            # never satisfy the structured contract. It can only trigger the
+            # explicitly bounded itinerary regeneration at the call site.
+            finish_reason = choice.get("finish_reason")
+            if finish_reason == "length":
+                raise ProviderCompletionTruncated("Provider completion was truncated")
+            if finish_reason != "stop":
                 raise ValueError
             text = choice["message"]["content"]
             # Structured itinerary replies can exceed the ordinary short-chat
@@ -811,6 +693,8 @@ class OpenAiCompatibleProviderAdapter:
             if not isinstance(text, str) or not 1 <= len(text) <= 8192:
                 raise ValueError
             return text
+        except ProviderCompletionTruncated:
+            raise
         except Exception:
             raise ProviderTransportError("Provider inference response was invalid") from None
 

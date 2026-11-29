@@ -336,6 +336,20 @@ function reportResponseWaitCallsite(page) {
   };
 }
 
+async function boundedBrowserResponse(responsePromise, label, timeoutMs = 20_000) {
+  let timer;
+  try {
+    return await Promise.race([
+      responsePromise,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`browser_response_timeout_${label}`)), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 const localeCopy = {
   'fa-IR': {
     workspace: 'برنامه‌های سفر من',
@@ -577,6 +591,8 @@ async function runNationalCatalogueAcceptance(browser, api, audit, artifactRoot)
   if (!archivePath || !existsSync(archivePath)) throw new Error('national_acceptance_owner_archive_missing');
   const context = await browser.newContext({ locale: 'en-US' });
   const page = await context.newPage();
+  page.setDefaultTimeout(20_000);
+  page.setDefaultNavigationTimeout(20_000);
   const trace = [];
   const networkTrace = [];
   let partnerUiMatrix = [];
@@ -1314,46 +1330,120 @@ async function runNationalCatalogueAcceptance(browser, api, audit, artifactRoot)
     if (!latestCompanyRevision?.revision_id || latestCompanyRevision.event_kind !== 'request_revised') {
       throw new Error('company_response_latest_shared_revision_missing');
     }
-    const companyAcceptance = await requestBrowserJson(page, responsePath, 'POST', currentIdentity.csrfToken, {
-      client_request_id: randomUUID(), revision_id: latestCompanyRevision.revision_id,
-      response_kind: 'accepted_as_requested', message: 'Isolated acceptance: request can be supported as submitted.',
-    }, trace);
-    const companyCounterOffer = await requestBrowserJson(page, responsePath, 'POST', currentIdentity.csrfToken, {
-      client_request_id: randomUUID(), revision_id: latestCompanyRevision.revision_id,
-      response_kind: 'counter_offer', message: 'Isolated acceptance: alternate price and date range.',
-      proposed_price_toman: 27_000_000, proposed_start_date: '2026-12-05',
-      proposed_end_date: '2026-12-08', proposed_schedule_notes: 'Proposed adjusted departure sequence.',
-    }, trace);
-    if (companyAcceptance.delivery_channel !== 'authenticated_traveler_inbox'
-      || companyAcceptance.response?.response_kind !== 'accepted_as_requested'
-      || companyCounterOffer.response?.response_kind !== 'counter_offer'
-      || companyAcceptance.response?.traveler_decision !== 'pending'
-      || companyCounterOffer.response?.traveler_decision !== 'pending') {
-      throw new Error('company_response_acceptance_or_counteroffer_not_created');
+    // Exercise the actual protected deep-link and response controls, not just
+    // the same API through page.request. The link remains organization-scoped
+    // and the response remains tied to the latest consented revision.
+    const responseLink = await page.locator('.partner-request-item a.partner-share-link').evaluateAll(
+      (anchors, target) => anchors.map(anchor => (anchor instanceof HTMLAnchorElement ? anchor.href : ''))
+        .find(href => {
+          const url = new URL(href);
+          return url.searchParams.get('share') === target.shareId
+            && url.searchParams.get('revision') === String(target.revisionNumber)
+            && url.searchParams.get('view') === 'request';
+        }) ?? null,
+      { shareId: responseShareId, revisionNumber: latestCompanyRevision.revision_number },
+    );
+    if (!responseLink) throw new Error('company_response_protected_link_missing');
+    await page.goto(responseLink, { waitUntil: 'domcontentloaded' });
+    await page.locator('.partner-response-actions').waitFor({ state: 'visible' });
+    milestone('company protected request link opened; response controls rendered');
+    let companyPostRequestSeen = false;
+    let companyPostResponseStatus = null;
+    page.on('request', request => {
+      const url = new URL(request.url());
+      if (url.origin === webOrigin && url.pathname === responsePath && request.method() === 'POST') {
+        companyPostRequestSeen = true;
+        milestone('company response POST dispatched');
+      }
+    });
+    page.on('response', response => {
+      const url = new URL(response.url());
+      if (url.origin === webOrigin && url.pathname === responsePath && response.request().method() === 'POST') {
+        companyPostResponseStatus = response.status();
+        milestone(`company response POST returned HTTP ${response.status()}`);
+      }
+    });
+    milestone('company acceptance submission started');
+    const acceptanceWait = page.waitForResponse(response =>
+      new URL(response.url()).pathname === responsePath && response.request().method() === 'POST', { timeout: 15_000 });
+    await page.locator('.partner-response-mode button').nth(0).click();
+    if (await page.locator('.partner-response-send').isDisabled()) throw new Error('company_acceptance_submit_disabled');
+    await page.locator('.partner-response-send').click();
+    milestone('company acceptance control clicked; waiting for API result');
+    let acceptanceResponse;
+    try { acceptanceResponse = await boundedBrowserResponse(acceptanceWait, 'company_acceptance'); }
+    catch {
+      const controlState = await page.locator('.partner-response-actions').evaluate(root => ({
+        submitDisabled: root.querySelector('.partner-response-send')?.hasAttribute('disabled') ?? true,
+        noticePresent: Boolean(root.querySelector('[role="status"]')),
+      }));
+      throw new Error(`company_acceptance_response_missing_request_${companyPostRequestSeen}_status_${companyPostResponseStatus ?? 'none'}_disabled_${controlState.submitDisabled}_notice_${controlState.noticePresent}`);
     }
+    if (acceptanceResponse.status() !== 201) throw new Error('company_response_acceptance_ui_failed');
+    milestone('company accepted request through UI');
+
+    await page.locator('.partner-response-mode button').nth(1).click();
+    const proposedInputs = page.locator('.partner-proposed-changes input');
+    if (await proposedInputs.count() !== 3) throw new Error('company_counteroffer_ui_fields_missing');
+    await proposedInputs.nth(0).fill('27000000');
+    await proposedInputs.nth(1).fill('2026-12-05');
+    await proposedInputs.nth(2).fill('2026-12-08');
+    await page.locator('.partner-proposed-changes textarea').fill('Proposed adjusted departure sequence.');
+    milestone('company counteroffer submission started');
+    const counterOfferWait = page.waitForResponse(response =>
+      new URL(response.url()).pathname === responsePath && response.request().method() === 'POST', { timeout: 15_000 });
+    await page.locator('.partner-response-send').click();
+    milestone('company counteroffer control clicked; waiting for API result');
+    const counterOfferResponse = await boundedBrowserResponse(counterOfferWait, 'company_counteroffer');
+    if (counterOfferResponse.status() !== 201) throw new Error('company_counteroffer_ui_failed');
+    milestone('company submitted counteroffer through UI');
     const companyResponseHistory = await requestBrowserJson(page, responsePath, 'GET', undefined, undefined, trace);
-    if (!companyResponseHistory.items.some(item => item.response_id === companyAcceptance.response.response_id)
-      || !companyResponseHistory.items.some(item => item.response_id === companyCounterOffer.response.response_id)) {
-      throw new Error('company_response_history_not_persisted');
+    const companyAcceptance = companyResponseHistory.items.find(item =>
+      item.response_kind === 'accepted_as_requested' && item.revision_id === latestCompanyRevision.revision_id);
+    const companyCounterOffer = companyResponseHistory.items.find(item =>
+      item.response_kind === 'counter_offer' && item.revision_id === latestCompanyRevision.revision_id);
+    if (!companyAcceptance?.response_id || !companyCounterOffer?.response_id
+      || companyAcceptance.traveler_decision !== 'pending'
+      || companyCounterOffer.traveler_decision !== 'pending') {
+      throw new Error('company_response_acceptance_or_counteroffer_not_created');
     }
 
     await page.locator('.auth-signed-in button').first().click();
     await page.locator('.auth-entry > button').first().waitFor({ state: 'visible' });
     currentPhone = travelerPhone;
     currentIdentity = await signIn(page, api.controlPort, api.controlToken, travelerPhone);
+    milestone('traveler reauthenticated after company response');
+    await page.goto(webOrigin, { waitUntil: 'domcontentloaded' });
+    await page.locator('.auth-signed-in').waitFor({ state: 'visible' });
+    await page.locator(`[data-trip-id="${trip.trip_id}"]`).locator('button').first().click();
+    await page.locator('.traveler-company-response').first().waitFor({ state: 'visible' });
+    milestone('traveler response inbox rendered in browser');
     const tripBeforeCompanyDecision = await requestBrowserJson(page, `/api/v1/trips/${trip.trip_id}`, 'GET', undefined, undefined, trace);
     const travelerCompanyResponses = await requestBrowserJson(page,
       `/api/v1/partners/trips/${trip.trip_id}/company-responses`, 'GET', undefined, undefined, trace);
-    if (!travelerCompanyResponses.items.some(item => item.response_id === companyAcceptance.response.response_id)
-      || !travelerCompanyResponses.items.some(item => item.response_id === companyCounterOffer.response.response_id)) {
+    milestone('traveler trip and private company-response API reads completed');
+    if (!travelerCompanyResponses.items.some(item => item.response_id === companyAcceptance.response_id)
+      || !travelerCompanyResponses.items.some(item => item.response_id === companyCounterOffer.response_id)) {
       throw new Error('traveler_company_response_inbox_missing_company_replies');
     }
-    const counterDecision = await requestBrowserJson(page,
-      `/api/v1/partners/trips/${trip.trip_id}/company-responses/${companyCounterOffer.response.response_id}/decision`,
-      'POST', currentIdentity.csrfToken, { decision: 'accepted' }, trace);
-    if (counterDecision.traveler_decision !== 'accepted') {
-      throw new Error('traveler_company_counteroffer_decision_failed');
+    const counterDecisionPath = `/api/v1/partners/trips/${trip.trip_id}/company-responses/${companyCounterOffer.response_id}/decision`;
+    await page.locator(`#company-response-${companyCounterOffer.response_id}`).waitFor({ state: 'visible' });
+    milestone('traveler counteroffer decision action rendered');
+    page.once('dialog', dialog => dialog.accept());
+    const counterDecisionWait = page.waitForResponse(response =>
+      new URL(response.url()).pathname === counterDecisionPath && response.request().method() === 'POST', { timeout: 15_000 });
+    await page.locator(`#company-response-${companyCounterOffer.response_id}`)
+      .getByRole('button', { name: 'Accept response' }).click();
+    milestone('traveler accepted counteroffer control clicked');
+    const counterDecisionResponse = await boundedBrowserResponse(counterDecisionWait, 'traveler_decision');
+    if (counterDecisionResponse.status() !== 200) {
+      throw new Error('traveler_company_counteroffer_ui_decision_failed');
     }
+    const acceptedDecisionState = await requestBrowserJson(page,
+      `/api/v1/partners/trips/${trip.trip_id}/company-responses`, 'GET', undefined, undefined, trace);
+    if (acceptedDecisionState.items.find(item => item.response_id === companyCounterOffer.response_id)
+      ?.traveler_decision !== 'accepted') throw new Error('traveler_company_counteroffer_ui_decision_not_persisted');
+    milestone('traveler accepted counteroffer through UI');
     const tripAfterCompanyDecision = await requestBrowserJson(page, `/api/v1/trips/${trip.trip_id}`, 'GET', undefined, undefined, trace);
     if (tripBeforeCompanyDecision.version !== tripAfterCompanyDecision.version
       || JSON.stringify(tripBeforeCompanyDecision.confirmed_requirements)
@@ -1365,7 +1455,7 @@ async function runNationalCatalogueAcceptance(browser, api, audit, artifactRoot)
     currentIdentity = await signIn(page, api.controlPort, api.controlToken, travelerPhone);
     const travelerResponsesAfterRelogin = await requestBrowserJson(page,
       `/api/v1/partners/trips/${trip.trip_id}/company-responses`, 'GET', undefined, undefined, trace);
-    if (travelerResponsesAfterRelogin.items.find(item => item.response_id === companyCounterOffer.response.response_id)
+    if (travelerResponsesAfterRelogin.items.find(item => item.response_id === companyCounterOffer.response_id)
       ?.traveler_decision !== 'accepted') {
       throw new Error('traveler_company_decision_not_persisted_after_reauthentication');
     }
@@ -1373,7 +1463,7 @@ async function runNationalCatalogueAcceptance(browser, api, audit, artifactRoot)
     await page.locator('.auth-entry > button').first().waitFor({ state: 'visible' });
     currentIdentity = await signIn(page, api.controlPort, api.controlToken, companyPhone);
     const companyResponsesAfterRelogin = await requestBrowserJson(page, responsePath, 'GET', undefined, undefined, trace);
-    if (companyResponsesAfterRelogin.items.find(item => item.response_id === companyCounterOffer.response.response_id)
+    if (companyResponsesAfterRelogin.items.find(item => item.response_id === companyCounterOffer.response_id)
       ?.traveler_decision !== 'accepted') {
       throw new Error('company_response_decision_not_visible_after_reauthentication');
     }
@@ -2401,7 +2491,7 @@ async function runRealProviderJourney(browser, api, audit, artifactRoot, provide
       || before.route?.host !== new URL(provider.endpoint).hostname) {
       throw new Error('real_chat_provider_route_identity_mismatch');
     }
-    const requestText = 'Ø¨Ø±Ø§ÛŒ Ø³Ù‡ Ù†ÙØ± Ø§Ø² Ù…Ø´Ù‡Ø¯ Ø¨Ù‡ Ø´ÛŒØ±Ø§Ø²ØŒ Ú†Ù‡Ø§Ø± Ø±ÙˆØ²ØŒ Ø¨Ø§ Ø¨ÙˆØ¯Ø¬Ù‡ Û²Û° Ù…ÛŒÙ„ÛŒÙˆÙ† ØªÙˆÙ…Ø§Ù†Ø› Ø¹Ù„Ø§Ù‚Ù‡â€ŒÙ…Ù†Ø¯ Ø¨Ù‡ Ø¨Ø§Øºâ€ŒÙ‡Ø§ØŒ Ø¢Ø«Ø§Ø± ØªØ§Ø±ÛŒØ®ÛŒ Ùˆ ØºØ°Ø§ÛŒ Ù…Ø­Ù„ÛŒØŒ Ù…Ø³ÛŒØ±Ù‡Ø§ÛŒ Ø³Ø¨Ú© Ùˆ Ù‡ÙˆØ§ÛŒ Ù…Ø¹ØªØ¯Ù„ Ù‡Ø³ØªÛŒÙ….';
+    const requestText = '\u0628\u0631\u0627\u06cc \u0633\u0647 \u0646\u0641\u0631 \u0627\u0632 \u0645\u0634\u0647\u062f \u0628\u0647 \u0634\u06cc\u0631\u0627\u0632\u060c \u0686\u0647\u0627\u0631 \u0631\u0648\u0632\u060c \u0628\u0627 \u0628\u0648\u062f\u062c\u0647\u0654 \u06f2\u06f0 \u0645\u06cc\u0644\u06cc\u0648\u0646 \u062a\u0648\u0645\u0627\u0646\u061b \u0628\u0647 \u0628\u0627\u063a\u200c\u0647\u0627\u060c \u0622\u062b\u0627\u0631 \u062a\u0627\u0631\u06cc\u062e\u06cc \u0648 \u063a\u0630\u0627\u06cc \u0645\u062d\u0644\u06cc \u0639\u0644\u0627\u0642\u0647\u200c\u0645\u0646\u062f\u06cc\u0645\u061b \u0645\u0633\u06cc\u0631\u0647\u0627\u06cc \u0633\u0628\u06a9 \u0648 \u0647\u0648\u0627\u06cc \u0645\u0639\u062a\u062f\u0644 \u0631\u0627 \u0645\u06cc\u200c\u067e\u0633\u0646\u062f\u06cc\u0645.';
     const firstTurn = page.waitForResponse(response =>
       new URL(response.url()).pathname.endsWith('/assistant-turns') && response.request().method() === 'POST');
     await page.locator('#trip-prompt').fill(requestText);
@@ -2412,7 +2502,8 @@ async function runRealProviderJourney(browser, api, audit, artifactRoot, provide
       const failedCalls = await checkedControl(api.controlPort, api.controlToken, { action: 'assistant_call_status' });
       throw new Error(`real_chat_initial_turn_failed_status_${firstResponse.status()}_attempts_${failedCalls.attempts}`
         + `_successes_${failedCalls.successes}_upstream_${api.safeChatUpstreamStatus() || 'unknown'}`
-        + `_adapter_${api.safeAssistantFailure() || 'unknown'}`);
+        + `_adapter_${api.safeAssistantFailure() || 'unknown'}`
+        + `_provider_failure_${failedCalls.last_failure_category || 'unknown'}`);
     }
     tripId = firstBody.trip.trip_id;
     conversationId = firstBody.conversation.conversation_id;
@@ -2482,9 +2573,9 @@ async function runRealProviderJourney(browser, api, audit, artifactRoot, provide
       throw new Error('real_chat_fields_not_synchronized_to_profile_form');
     }
 
-    await page.locator('#profile-origin').fill('Ù…Ø´Ù‡Ø¯');
-    await page.locator('#profile-budget').fill('Û²Ûµ Ù…ÛŒÙ„ÛŒÙˆÙ† ØªÙˆÙ…Ø§Ù†');
-    await page.locator('#trip-follow-up').fill('ØªØ§Ø±ÛŒØ® Ø´Ø±ÙˆØ¹ Ø³ÙØ± 2026-12-05 Ùˆ ØªØ§Ø±ÛŒØ® Ù¾Ø§ÛŒØ§Ù† 2026-12-08 Ø§Ø³Øª. Ø¨ÙˆØ¯Ø¬Ù‡Ù” Ø§ØµÙ„Ø§Ø­â€ŒØ´Ø¯Ù‡ Û²Ûµ Ù…ÛŒÙ„ÛŒÙˆÙ† ØªÙˆÙ…Ø§Ù† Ø§Ø³Øª.');
+    await page.locator('#profile-origin').fill('\u0645\u0634\u0647\u062f');
+    await page.locator('#profile-budget').fill('\u06f2\u06f5 \u0645\u06cc\u0644\u06cc\u0648\u0646 \u062a\u0648\u0645\u0627\u0646');
+    await page.locator('#trip-follow-up').fill('\u062a\u0627\u0631\u06cc\u062e \u0634\u0631\u0648\u0639 \u0633\u0641\u0631 2026-12-05 \u0648 \u062a\u0627\u0631\u06cc\u062e \u067e\u0627\u06cc\u0627\u0646 \u0633\u0641\u0631 2026-12-08 \u0627\u0633\u062a. \u0628\u0648\u062f\u062c\u0647\u0654 \u0627\u0635\u0644\u0627\u062d\u200c\u0634\u062f\u0647 25 \u0645\u06cc\u0644\u06cc\u0648\u0646 \u062a\u0648\u0645\u0627\u0646 \u0627\u0633\u062a.');
     const correctionResponsePromise = page.waitForResponse(response =>
       new URL(response.url()).pathname.endsWith('/assistant-turns') && response.request().method() === 'POST');
     await page.locator('.assistant-controls > button').click();
@@ -2507,8 +2598,8 @@ async function runRealProviderJourney(browser, api, audit, artifactRoot, provide
     await page.locator('.assistant-candidate').waitFor({ state: 'visible' });
     await page.locator('.assistant-candidate button').first().click();
     const manualOrigin = normalizedPersianText(await page.locator('#profile-origin').inputValue());
-    safeResult.manualEditPreserved = manualOrigin.includes('Ù…Ø´Ù‡Ø¯')
-      && await page.locator('#profile-budget').inputValue() === 'Û²Ûµ Ù…ÛŒÙ„ÛŒÙˆÙ† ØªÙˆÙ…Ø§Ù†';
+    safeResult.manualEditPreserved = manualOrigin.includes('\u0645\u0634\u0647\u062f')
+      && await page.locator('#profile-budget').inputValue() === '\u06f2\u06f5 \u0645\u06cc\u0644\u06cc\u0648\u0646 \u062a\u0648\u0645\u0627\u0646';
     if (!safeResult.manualEditPreserved) throw new Error('real_chat_candidate_overwrote_manual_origin');
     const dateUpdates = [['start', '2026-12-05'], ['end', '2026-12-08']];
     safeResult.followUpDatesFromModel = true;
@@ -2524,13 +2615,13 @@ async function runRealProviderJourney(browser, api, audit, artifactRoot, provide
       if (await page.locator(id).inputValue() !== iso) throw new Error('issue23_calendar_iso_mismatch');
     }
     if (!await page.locator('#profile-travel-difficulty').inputValue()) {
-      await page.locator('#profile-travel-difficulty').fill('Ù…Ø³ÛŒØ±Ù‡Ø§ÛŒ Ø³Ø¨Ú©');
+      await page.locator('#profile-travel-difficulty').fill('\u0645\u0633\u06cc\u0631\u0647\u0627\u06cc \u0633\u0628\u06a9');
     }
     if (!await page.locator('#profile-weather-preferences').inputValue()) {
-      await page.locator('#profile-weather-preferences').fill('Ù‡ÙˆØ§ÛŒ Ù…Ø¹ØªØ¯Ù„');
+      await page.locator('#profile-weather-preferences').fill('\u0647\u0648\u0627\u06cc \u0645\u0639\u062a\u062f\u0644');
     }
     if (!await page.locator('#profile-local-cuisine').inputValue()) {
-      await page.locator('#profile-local-cuisine').fill('ØºØ°Ø§ÛŒ Ù…Ø­Ù„ÛŒ');
+      await page.locator('#profile-local-cuisine').fill('\u063a\u0630\u0627\u06cc \u0645\u062d\u0644\u06cc');
     }
     safeResult.invocationAttempts = (await checkedControl(api.controlPort, api.controlToken, { action: 'assistant_call_status' })).attempts;
     safeResult.successfulInvocations = (await checkedControl(api.controlPort, api.controlToken, { action: 'assistant_call_status' })).successes;
@@ -2542,7 +2633,7 @@ async function runRealProviderJourney(browser, api, audit, artifactRoot, provide
     await confirmation.click();
     if ((await profileSaved).status() !== 200) throw new Error('real_chat_profile_save_failed');
     const confirmed = await (await page.request.get(`${webOrigin}/api/v1/trips/${tripId}`)).json();
-    if (confirmed.confirmed_requirements?.origin !== 'Ù…Ø´Ù‡Ø¯'
+    if (confirmed.confirmed_requirements?.origin !== '\u0645\u0634\u0647\u062f'
       || Number(confirmed.confirmed_requirements?.budget?.amount) !== 25
       || confirmed.confirmed_requirements?.confirmation_source !== 'traveler_reviewed') {
       throw new Error('real_chat_confirmed_snapshot_did_not_preserve_manual_edit');
@@ -2662,6 +2753,24 @@ async function runRealProviderJourney(browser, api, audit, artifactRoot, provide
         + `_${safeResult.unresolvedFields.join('_') || 'no_listed_field'}`);
     }
 
+    // Prove the AI-generated provisional itinerary survives a fresh authenticated
+    // session, rather than relying only on the in-page component state.
+    await page.locator('.auth-signed-in button').first().click();
+    await page.locator('.auth-entry > button').first().waitFor({ state: 'visible' });
+    identity = await signIn(page, api.controlPort, api.controlToken, phone);
+    const reopenedTrip = await requestBrowserJson(page, `/api/v1/trips/${tripId}`, 'GET');
+    if (!reopenedTrip?.trip_id || reopenedTrip.trip_id !== tripId) {
+      throw new Error('real_chat_trip_not_reopened_after_reauthentication');
+    }
+    if (recBody.status !== 'available') {
+      const reloadedDraft = await requestBrowserJson(page, `/api/v1/trips/${tripId}/provisional-itineraries`, 'GET');
+      if (!reloadedDraft?.provisional_itinerary_id || !Array.isArray(reloadedDraft.days)
+        || reloadedDraft.days.length !== 4) {
+        throw new Error('real_chat_provisional_itinerary_not_reopened_after_reauthentication');
+      }
+      safeResult.persistedAndReopenedAfterReauthentication = true;
+    }
+
     // Exercise the positive deterministic recommendation/itinerary boundary
     // with the existing clearly synthetic test identities, only when the
     // disposable database's real production publication view is empty. This
@@ -2735,7 +2844,7 @@ async function runRealProviderJourney(browser, api, audit, artifactRoot, provide
     await page.getByRole('heading', { name: 'Partner workspace' }).waitFor({ state: 'visible' });
     const createCompany = async (label, identityForCompany, approve = true) => {
       const orgForm = page.locator('form.partner-card').filter({
-        has: page.getByRole('heading', { name: 'Organization', exact: true }),
+        has: page.getByRole('heading', { name: 'Company', exact: true }),
       });
       const legalName = `V2 acceptance ${label}`;
       const displayName = `V2 acceptance ${label}`;

@@ -139,7 +139,6 @@ def test_lm_studio_structured_contract_accepts_only_named_traveler_fields():
                 "requirement_evidence": {"origin": "\u0627\u0632 \u0645\u0634\u0647\u062f", "destination": "\u0628\u0631\u0645 \u0634\u06cc\u0631\u0627\u0632"},
                 "ambiguous_requirements": {"origin": [], "destination": []},
                 "clarification": None,
-                "provisional_itinerary": None,
             }, ensure_ascii=False)},
         }]})
 
@@ -147,7 +146,10 @@ def test_lm_studio_structured_contract_accepts_only_named_traveler_fields():
     request_text = "\u0627\u0632 \u0645\u0634\u0647\u062f \u0645\u06cc \u062e\u0648\u0627\u0645 \u0628\u0631\u0645 \u0634\u06cc\u0631\u0627\u0632"
     result = asyncio.run(provider.invoke(ChatRequest(locale="fa-IR", text=request_text)))
     assert result.requirements == {"origin": "\u0645\u0634\u0647\u062f", "destination": "\u0634\u06cc\u0631\u0627\u0632"}
+    schema = seen["body"]["response_format"]["json_schema"]["schema"]
     assert seen["body"]["response_format"]["json_schema"]["strict"] is True
+    assert "provisional_itinerary" not in schema["properties"]
+    assert "provisional_itinerary" not in schema["required"]
     assert seen["body"]["messages"][-1]["content"] == request_text
 
 
@@ -183,10 +185,13 @@ def test_lm_studio_itinerary_uses_compact_exact_day_schema_and_confirmed_context
     assert result.provisional_itinerary is not None
     assert len(result.provisional_itinerary.days) == day_count
     body = seen["body"]
-    assert body["max_tokens"] == 800
+    assert body["max_tokens"] == min(4096, max(800, 240 + 200 * day_count))
     assert body["response_format"]["json_schema"]["name"] == "rahgard_provisional_itinerary"
     schema = body["response_format"]["json_schema"]["schema"]["properties"]["provisional_itinerary"]["properties"]["days"]
     assert schema["minItems"] == schema["maxItems"] == day_count
+    assert [item["properties"]["day_number"]["enum"] for item in schema["prefixItems"]] == [
+        [day] for day in range(1, day_count + 1)
+    ]
     assert len(body["messages"]) == 3
     assert all("Old contradictory request" not in message["content"] for message in body["messages"])
     assert all("client-generated profile summary" not in message["content"] for message in body["messages"])
@@ -194,6 +199,123 @@ def test_lm_studio_itinerary_uses_compact_exact_day_schema_and_confirmed_context
     reviewed = json.loads(context["reviewed_profile"])
     assert reviewed["destinations"] == ["Shiraz"]
     assert reviewed["duration_days"] == 5
+
+
+def test_itinerary_generation_retries_once_after_invalid_model_contract():
+    calls = []
+
+    async def respond(request):
+        body = json.loads(request.content)
+        calls.append(body)
+        if len(calls) == 1:
+            # Model response is complete JSON but violates sequential-day contract.
+            proposal = {
+                "status": "provisional_unverified",
+                "days": [
+                    {"day_number": 1, "stops": [{"name": "A", "role": "model_proposed"}]},
+                    {"day_number": 1, "stops": [{"name": "B", "role": "model_proposed"}]},
+                ],
+            }
+        else:
+            proposal = {
+                "status": "provisional_unverified",
+                "days": [
+                    {"day_number": n, "stops": [{"name": f"Suggestion {n}", "role": "model_proposed"}]}
+                    for n in (1, 2)
+                ],
+            }
+        return httpx.Response(200, json={"choices": [{
+            "finish_reason": "stop",
+            "message": {"content": json.dumps({"reply": "Draft", "provisional_itinerary": proposal})},
+        }]})
+
+    provider = OpenAiCompatibleChatAdapter(config(), transport=httpx.MockTransport(respond))
+    result = asyncio.run(provider.invoke(ChatRequest(
+        locale="en-US", text="Create the confirmed two-day draft.", provisional_itinerary_days=2,
+    )))
+    assert len(calls) == 2
+    assert calls[0]["max_tokens"] == 800
+    assert calls[1]["max_tokens"] == 2400
+    assert "Regenerate the complete itinerary" in calls[1]["messages"][-1]["content"]
+    assert [day.day_number for day in result.provisional_itinerary.days] == [1, 2]
+
+
+def test_itinerary_generation_regenerates_once_after_token_truncation():
+    calls = []
+
+    async def respond(request):
+        body = json.loads(request.content)
+        calls.append(body)
+        if len(calls) == 1:
+            return httpx.Response(200, json={"choices": [{
+                "finish_reason": "length", "message": {"content": '{"reply":'},
+            }]})
+        itinerary = {"status": "provisional_unverified", "days": [
+            {"day_number": 1, "stops": [{"name": "A", "role": "model_proposed"}]},
+            {"day_number": 2, "stops": [{"name": "B", "role": "model_proposed"}]},
+        ]}
+        return httpx.Response(200, json={"choices": [{
+            "finish_reason": "stop",
+            "message": {"content": json.dumps({"reply": "Draft", "provisional_itinerary": itinerary})},
+        }]})
+
+    provider = OpenAiCompatibleChatAdapter(config(), transport=httpx.MockTransport(respond))
+    result = asyncio.run(provider.invoke(ChatRequest(
+        locale="en-US", text="Create a confirmed two-day draft.", provisional_itinerary_days=2,
+    )))
+    assert len(result.provisional_itinerary.days) == 2
+    assert len(calls) == 2 and calls[0]["max_tokens"] == 800 and calls[1]["max_tokens"] == 2400
+
+
+def test_itinerary_generation_fails_closed_after_one_invalid_regeneration():
+    calls = 0
+
+    async def respond(_request):
+        nonlocal calls
+        calls += 1
+        proposal = {"status": "provisional_unverified", "days": [
+            {"day_number": 1, "stops": [{"name": "A", "role": "model_proposed"}]},
+            {"day_number": 1, "stops": [{"name": "B", "role": "model_proposed"}]},
+        ]}
+        return httpx.Response(200, json={"choices": [{
+            "finish_reason": "stop",
+            "message": {"content": json.dumps({"reply": "Draft", "provisional_itinerary": proposal})},
+        }]})
+
+    provider = OpenAiCompatibleChatAdapter(config(), transport=httpx.MockTransport(respond))
+    with pytest.raises(AiCapabilityUnavailable):
+        asyncio.run(provider.invoke(ChatRequest(
+            locale="en-US", text="Create the confirmed two-day draft.", provisional_itinerary_days=2,
+        )))
+    assert calls == 2
+
+
+def test_structured_extraction_retries_one_invalid_response_without_regex_substitution():
+    calls = []
+
+    async def respond(request):
+        body = json.loads(request.content)
+        calls.append(body)
+        if len(calls) == 1:
+            content = '{"reply":'
+        else:
+            content = json.dumps({
+                "reply": "Please review the interpretation.",
+                "requirements": {"origin": "Mashhad", "destination": "Shiraz"},
+                "requirement_evidence": {"origin": "from Mashhad", "destination": "to Shiraz"},
+                "clarification": None,
+            })
+        return httpx.Response(200, json={"choices": [{
+            "finish_reason": "stop", "message": {"content": content},
+        }]})
+
+    provider = OpenAiCompatibleChatAdapter(config(), transport=httpx.MockTransport(respond))
+    reply = asyncio.run(provider.invoke(ChatRequest(
+        locale="en-US", text="I want to go from Mashhad to Shiraz.",
+    )))
+    assert len(calls) == 2
+    assert "Regenerate a complete response" in calls[1]["messages"][-1]["content"]
+    assert reply.requirements == {"origin": "Mashhad", "destination": "Shiraz"}
 
 
 def test_provider_chat_text_limit_matches_structured_parser_eight_kibibyte_limit():
