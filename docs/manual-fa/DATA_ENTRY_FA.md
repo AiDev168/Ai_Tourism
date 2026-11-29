@@ -1,5 +1,5 @@
 # راهنمای پرکردن فرم‌ها و نگاشت به جدول‌ها
-[فهرست اصلی](README.md) — مبنا cab603a7d40cfa35dd20de2ffb12a336d84f56ff. نمونه‌ها آزمایشی‌اند. قید API لزوماً به معنی حضور فیلد در UI نیست؛ نبود فرم مجوز نوشتن مستقیم نیست.
+[فهرست اصلی](README.md) — مبنای بازبینی سورس: f4262d57529606b8e63816ff7001e7d0d742b51e (۲۹ نوامبر ۲۰۲۶). تغییرات زیر در سورس موجودند؛ ذخیره و بازخوانی احرازشدهٔ این تغییرات و استقرار سروری هنوز تأیید نشده‌اند. نمونه‌ها آزمایشی‌اند. قید API لزوماً به معنی حضور فیلد در UI نیست؛ نبود فرم مجوز نوشتن مستقیم نیست.
 
 ## شرکت — /partners
 | ورودی | مثال/معنا | قرارداد API | جدول/فیلد |
@@ -12,16 +12,18 @@
 | شرح و زبان | شرح خدمت، fa-IR/en-US/ar | شرح اختیاری تا ۴۰۰۰ | partner.service_localizations.description/locale |
 | اتصال مقصد | انتخاب مقصد منتشرشده | شناسه مثبت، at/serves/near/route_endpoint | partner.service_destinations |
 | شاهد اتصال | علت ارتباط | اختیاری تا ۱۰۰۰ | partner.service_destinations.evidence_note |
-| زمان‌بندی | opening_window/departure/appointment/event/other | انتخاب، منطقه زمانی تا ۸۰، زمان شروع/پایان | partner.schedules |
+| زمان‌بندی | زمان بازدید/حرکت/قرار/رویداد/سایر | انتخاب، منطقه زمانی، شروع/پایان و پایان اعتبار اختیاری در فرم؛ تکرار ساخت‌یافته هنوز فرم ندارد | partner.schedules |
 | پیشنهاد | tour؛ انتخاب خدمت و زمان | نوع ۱–۸۰، اعتبار اختیاری، ظرفیت صحیح غیرمنفی | partner.offers |
-| وضعیت قیمت | known/unknown/not_applicable/conflicting | صفر را جای نامعلوم نزنید | partner.prices.price_state |
+| وضعیت قیمت | قیمت معلوم/نامعلوم/نامربوط/متعارض | فرم فعلی فقط قیمت معلوم ثبت می‌کند؛ سایر حالات قرارداد API هستند. صفر را جای نامعلوم نزنید | partner.prices.price_state |
 | مبلغ | مبلغ واقعی | غیرمنفی، ۱۴ رقم و ۲ اعشار | partner.prices.amount |
 | ارز و واحد | IRR؛ واحد و denomination طبق قرارداد | ارز سه حرف بزرگ؛ دو رشته اختیاری تا ۸۰ | partner.prices.currency/denomination/unit |
 | مالیات | بله/خیر/نامعلوم | bool یا null | partner.prices.tax_included |
-| دسترسی | available/unavailable/limited/unknown/not_applicable | پیشنهاد، زمان‌بندی، وقوع، مشاهده، شروع و پایان اعتبار | partner.availability_snapshots |
+| دسترسی | موجود/ناموجود/محدود/نامعلوم/متعارض | فرم: پیشنهاد، زمان‌بندی، شروع و پایان اختیاری ارائه، تعداد اختیاری؛ زمان مشاهده و آغاز اعتبار خودکار، پایان اعتبار فعلاً ۲۴ ساعت بعد. در حالت نامعلوم تعداد باید خالی باشد | partner.availability_snapshots |
+| تعداد مشاهده‌شده | مثلاً ۸ صندلی آزاد | صحیح غیرمنفی یا خالی؛ نه ظرفیت تضمین‌شده آینده | partner.availability_snapshots.available_count |
+| پایان ارائه | مثلاً پایان تور ساعت ۱۴ | اختیاری؛ نباید قبل از شروع باشد | partner.availability_snapshots.occurrence_ends_at |
 | مدارک | مراجع قابل بررسی | ۱–۲۰ مرجع؛ اطلاعات اضافه محرمانه ندهید | partner.verification_cases.evidence_refs |
 
-ترتیب: سازمان → خدمت → مقصد/زمان → پیشنهاد → قیمت/دسترسی → ارسال مدارک. شناسه‌ها تولید/انتخاب می‌شوند؛ UUID آزاد نزنید. فرم مستقل شعبه وجود ندارد. بازبین: verified/needs_information/rejected، سپس approve/reject و سپس activate/deactivate/suspend؛ دلیل ۱۰–۲۰۰۰. شرکت خود را تأیید نکند. پاسخ به درخواست: accepted_as_requested/counter_offer، قیمت پیشنهادی تومان، تاریخ، یادداشت تا ۱۵۰۰ و پیام تا ۲۰۰۰؛ تصمیم مسافر accepted/declined. جداول مرتبط partner.trip_company_responses و traveler_request_revisions.
+ترتیب: سازمان → خدمت → مقصد/زمان → پیشنهاد → قیمت/دسترسی → ارسال مدارک. شناسه‌ها تولید/انتخاب می‌شوند؛ UUID آزاد نزنید. فرم مستقل شعبه وجود ندارد. شماره ثبت در مدل OrganizationInput پذیرفته نمی‌شود. ارز و مقیاس و مبنای قیمت هنوز ورودی متنی دارند؛ گزینه‌های فارسی استاندارد در صف اصلاح‌اند. قیمت و ظرفیت به شکل مشاهدهٔ تاریخ‌دار جدید ثبت می‌شوند و سوابق قبلی بازنویسی نمی‌شوند. بازبین: verified/needs_information/rejected، سپس approve/reject و سپس activate/deactivate/suspend؛ دلیل ۱۰–۲۰۰۰. شرکت خود را تأیید نکند. پاسخ به درخواست: accepted_as_requested/counter_offer، قیمت پیشنهادی تومان، تاریخ، یادداشت تا ۱۵۰۰ و پیام تا ۲۰۰۰؛ تصمیم مسافر accepted/declined. جداول مرتبط partner.trip_company_responses و traveler_request_revisions.
 
 ## کاتالوگ — /admin/catalogue-review
 | گام | فیلدهای واقعی و قاعده | مقصد داده |
@@ -33,6 +35,8 @@
 | تصمیم | accept/approve_new_identity/reject/defer/request_evidence، دلیل ۱–۲۰۰۰، مرجع شاهد و مقصد هدف در صورت نیاز | همان |
 | شاهد فیلد | منبع، identity/province/city/coordinates/description، مقدار ۱–۸۰۰۰، گزیده ۱–۶۰۰، تاریخ دریافت | knowledge.destination_candidate_evidence |
 | انتشار | کلید ۳–۲۴۰ با حروف کوچک انگلیسی/عدد/_/- و نقش property_reference یا representative_point | knowledge.destinations و catalogue_publication_events |
+
+**تفاوت API و فرم:** API تصمیم accept با رابطه و مقصد هدف و شاهد را می‌پذیرد؛ اما CandidateCard فعلی فقط تأیید هویت جدید، رد و تعویق دارد و رابطه unresolved و مقصد null ارسال می‌کند. تطبیق با مقصد موجود و ورود دستی مستقل مقصد در این نسخه فرم احرازشده ندارند. برای ورود داده از آرشیو و بازبینی موجود استفاده کنید؛ برای رفع کمبودها از SQL مستقیم استفاده نکنید.
 
 یک باغ نمونه را فقط بعد از شواهد معتبر هویت، موقعیت، استان/شهر و شرح منتشر کنید. نقطه نماینده ورودی دقیق نیست. ثبت منبع با تأیید منبع فرق دارد؛ انتشار به کنترل سمت سرور وابسته است.
 
@@ -52,7 +56,7 @@
 | فعال‌سازی | revision معتبر + expected_version |
 | fallback | حداکثر ۳ revision؛ پیش‌فرض خاموش |
 
-ترتیب: ذخیره پروفایل → کشف مدل → تست محدود → اعتبارسنجی → فعال‌سازی → درخواست واقعی دستیار با حساب مسافر → مشاهده Usage → Restart/بازخوانی. در خطا rollback به نسخه معتبر. پاسخ مستقیم LM Studio اثبات مسیر Rahgard نیست. جداول ai_provider.profiles/revisions/revision_validations/active_routes/fallback_policy؛ کلید در Vault و تنها secret_ref در DB. ویژگی پشتیبانی‌نشده را فعال نکنید.
+ترتیب: ذخیره پروفایل → کشف مدل → تست محدود → اعتبارسنجی → فعال‌سازی → درخواست واقعی دستیار با حساب مسافر → مشاهده Usage → Restart/بازخوانی. در سورس فعلی انتخاب و فعال‌سازی اتمی نسخه معتبر دیگر با expected_version فراهم شده و نیازی به غیرفعال‌کردن مسیر سالم قبل از تغییر نیست. این کار فقط در آزمون UI شبیه‌سازی‌شده احراز شده، نه تعویض واقعی و بازیابی کامل. در خطا rollback به نسخه معتبر. پاسخ مستقیم LM Studio اثبات مسیر Rahgard نیست. جداول ai_provider.profiles/revisions/revision_validations/active_routes/fallback_policy؛ کلید در Vault و تنها secret_ref در DB. ویژگی پشتیبانی‌نشده را فعال نکنید.
 
 ## سفر و اطلاعات خودکار
 مبدأ، مقصد، تاریخ/مدت، تعداد، بودجه و واحد، علاقه و محدودیت را در فرم تأیید سفر وارد کنید؛ بودجه کل/هر نفر و تومان/ریال را جدا کنید. travel.trips و trip_requirement_revisions، itinerary/stops یا provisional_itineraries و conversation.messages توسط سامانه پر می‌شوند. جدول‌های حساب، OTP، نشست، audit، grant، ledger، Viewها، PostGIS، embedding و امتیاز recommendation فرم SQL عمومی ندارند.
