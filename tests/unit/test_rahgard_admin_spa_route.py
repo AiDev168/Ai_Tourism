@@ -24,4 +24,3 @@ def test_apex_origin_routes_admin_spa_and_api_to_authoritative_services():
 def test_sensitive_local_owner_and_debug_auth_paths_remain_denied_at_origin():
     origin = (ROOT / "deploy/staging/nginx-apex-v2.conf.template").read_text()
     assert "location ~* ^/api/v1/auth/(otp|debug|local-owner)(/|$)" in origin
-
