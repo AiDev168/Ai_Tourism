@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { formatNumber, type Locale } from '../i18n/messages';
 import { tripMessages } from '../i18n/tripMessages';
 import { requirementClarificationMessages } from '../i18n/requirementClarificationMessages';
@@ -116,6 +116,7 @@ export function App() {
   const [error, setError] = useState('');
   const [heroImageFailed, setHeroImageFailed] = useState(false);
   const [authSession, setAuthSession] = useState<AuthSession | null>(null);
+  const clearAuthSession = useCallback(() => setAuthSession(null), []);
   const [adminAccess, setAdminAccess] = useState(false);
   const [adminWritesAvailable, setAdminWritesAvailable] = useState(false);
   const [online, setOnline] = useState(navigator.onLine);
@@ -292,7 +293,7 @@ export function App() {
         <a className="brand" href="/"><span className="brand-mark" aria-hidden="true">Ø±</span><span>{t('brand')}<small>{t('tagline')}</small></span></a>
         <div className="top-actions">
           <ThemeSwitcher locale={locale} />
-          <AuthPanel locale={locale} onSessionChange={setAuthSession} />
+          <AuthPanel key={authSession?.csrf_token ?? 'admin-signed-out'} locale={locale} onSessionChange={setAuthSession} adminEntry />
           <label className="sr-only" htmlFor="locale">{t('labelLanguage')}</label>
           <select id="locale" value={locale} onChange={event => setLocale(event.target.value as Locale)}>
             {(['fa-IR', 'en-US', 'ar'] as Locale[]).map(value => <option key={value} value={value}>{languageName[value]}</option>)}
@@ -301,7 +302,7 @@ export function App() {
       </header>
       {!authSession ? <main className="partner-workspace"><h1>{locale === 'fa-IR' ? 'برای ادامه وارد شوید' : locale === 'ar' ? 'سجّل الدخول للمتابعة' : 'Sign in to continue'}</h1></main>
       : window.location.pathname === '/admin'
-        ? <AdminControlCenter locale={locale} csrfToken={authSession.csrf_token} />
+        ? <AdminControlCenter locale={locale} csrfToken={authSession.csrf_token} onSessionExpired={clearAuthSession} />
       : window.location.pathname === '/admin/catalogue-review'
         ? <CatalogueReviewPanel locale={locale} csrfToken={authSession?.csrf_token ?? ''} readOnly={!adminWritesAvailable} />
         : <AiProviderAdminPanel locale={locale} csrfToken={authSession?.csrf_token ?? ''} />

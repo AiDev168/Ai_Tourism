@@ -29,6 +29,16 @@ describe('admin control center capability navigation', () => {
     expect(host.querySelector('.admin-control-nav')).toBeNull();
   });
 
+  it('distinguishes an expired session from missing administrator permission', async () => {
+    const expired = vi.fn();
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(response({ error: { code: 'unauthenticated' } }, 401)));
+    await act(async () => { root.render(<AdminControlCenter locale="en-US" csrfToken="expired-csrf" onSessionExpired={expired} />); }); await settle();
+    expect(host.textContent).toContain('Your session expired');
+    expect(host.textContent).toContain('Sign in again');
+    expect(expired).toHaveBeenCalledTimes(1);
+    expect(host.querySelector('.admin-control-nav')).toBeNull();
+  });
+
   it('keeps the company queue read-only unless the server explicitly allows step-up writes', async () => {
     const item = { case_id: 'case-3', organization_id: 'org-3', case_status: 'submitted', evidence_refs: [], legal_name: 'Example LLC', display_name: 'Example', registration_country: 'IR', application_status: 'submitted', verification_status: 'pending', participation_status: 'inactive' };
     vi.stubGlobal('fetch', vi.fn().mockImplementation((url: string) => {

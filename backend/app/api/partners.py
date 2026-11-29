@@ -184,10 +184,20 @@ class AvailabilityInput(BaseModel):
     offer_id: UUID
     schedule_id: UUID
     occurrence_starts_at: datetime
-    availability_state: Literal["available", "unavailable", "limited", "unknown", "not_applicable"]
+    occurrence_ends_at: datetime | None = None
+    availability_state: Literal["available", "unavailable", "limited", "unknown", "conflicting"]
+    available_count: int | None = Field(default=None, ge=0)
     observed_at: datetime
     valid_from: datetime
     valid_until: datetime
+
+    @model_validator(mode="after")
+    def validate_availability_count(self) -> "AvailabilityInput":
+        if self.availability_state == "unknown" and self.available_count is not None:
+            raise ValueError("unknown_availability_count_must_be_null")
+        if self.occurrence_ends_at and self.occurrence_ends_at < self.occurrence_starts_at:
+            raise ValueError("availability_occurrence_end_precedes_start")
+        return self
 
 
 class TravelerCompanyShareInput(BaseModel):
@@ -1031,8 +1041,8 @@ def workspace(
                 "services": "SELECT s.service_id,s.service_type,s.status,l.display_name,l.description FROM partner.services s LEFT JOIN partner.service_localizations l ON l.organization_id=s.organization_id AND l.service_id=s.service_id AND l.locale=%s WHERE s.organization_id=%s ORDER BY s.created_at DESC LIMIT 100",
                 "schedules": "SELECT schedule_id,service_id,schedule_type,timezone,starts_at,ends_at,status,observed_at,valid_until FROM partner.schedules WHERE organization_id=%s ORDER BY created_at DESC LIMIT 200",
                 "offers": "SELECT offer_id,service_id,schedule_id,offer_type,status,valid_from,valid_until,capacity_limit FROM partner.offers WHERE organization_id=%s ORDER BY created_at DESC LIMIT 200",
-                "prices": "SELECT price_id,offer_id,price_state,amount,currency,denomination,unit,observed_at,valid_until FROM partner.prices WHERE organization_id=%s ORDER BY created_at DESC LIMIT 200",
-                "availability": "SELECT snapshot_id,offer_id,schedule_id,occurrence_starts_at,availability_state,observed_at,valid_until FROM partner.availability_snapshots WHERE organization_id=%s ORDER BY created_at DESC LIMIT 200",
+                "prices": "SELECT price_id,offer_id,price_state,amount,currency,denomination,unit,tax_included,valid_from,observed_at,valid_until FROM partner.prices WHERE organization_id=%s ORDER BY created_at DESC LIMIT 200",
+                "availability": "SELECT snapshot_id,offer_id,schedule_id,occurrence_starts_at,occurrence_ends_at,availability_state,available_count,observed_at,valid_until FROM partner.availability_snapshots WHERE organization_id=%s ORDER BY created_at DESC LIMIT 200",
                 # The partner app role intentionally has no direct read grant on
                 # canonical storage. The publication view is the authorized
                 # source for destination details in the private workspace too.
@@ -1198,14 +1208,16 @@ def create_availability(
         with _connection(settings) as conn, conn.cursor() as cur:
             cur.execute("SELECT set_config('app.actor_id',%s,true)", (str(user.user_id),))
             cur.execute(
-                """INSERT INTO partner.availability_snapshots(organization_id,offer_id,schedule_id,occurrence_starts_at,availability_state,observed_at,valid_from,valid_until,created_by,source_kind)
-                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,'partner_asserted') RETURNING snapshot_id,availability_state,observed_at,valid_until""",
+                """INSERT INTO partner.availability_snapshots(organization_id,offer_id,schedule_id,occurrence_starts_at,occurrence_ends_at,availability_state,available_count,observed_at,valid_from,valid_until,created_by,source_kind)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'partner_asserted') RETURNING snapshot_id,availability_state,available_count,observed_at,valid_until""",
                 (
                     organization_id,
                     body.offer_id,
                     body.schedule_id,
                     body.occurrence_starts_at,
+                    body.occurrence_ends_at,
                     body.availability_state,
+                    body.available_count,
                     body.observed_at,
                     body.valid_from,
                     body.valid_until,

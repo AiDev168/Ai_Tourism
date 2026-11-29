@@ -13,6 +13,44 @@ beforeEach(() => { (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT
 afterEach(() => { act(() => root.unmount()); host.remove(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 describe('AI provider admin panel', () => {
+  it('switches an active validated route atomically through the activation API', async () => {
+    const profileA = { id: 'p1', name: 'Qwen profile', provider_kind: 'lm_studio', base_url: 'http://127.0.0.1:1234/v1', auth_mode: 'none', enabled: true, capabilities: { chat: { model_id: 'qwen' } }, timeout_seconds: 20, concurrency_limit: 1, version: 1, secret_configured: false };
+    const profileB = { ...profileA, id: 'p2', name: 'Second approved route', capabilities: { chat: { model_id: 'second-model' } } };
+    const revisions = [
+      { revision: 'r1', profile_id: 'p1', profile_name: 'Qwen profile', capability: 'chat', model_id: 'qwen', validation_status: 'valid', validated_at: '2026-11-29T00:00:00Z', active: true },
+      { revision: 'r2', profile_id: 'p2', profile_name: 'Second approved route', capability: 'chat', model_id: 'second-model', validation_status: 'valid', validated_at: '2026-11-29T00:00:00Z', active: false },
+    ];
+    let route = { capability: 'chat', profile_id: 'p1', profile_name: 'Qwen profile', revision: 'r1', model_id: 'qwen', active: true, version: 5 };
+    let activationBody: Record<string, unknown> | null = null;
+    const fetchMock = vi.fn().mockImplementation((url: string, init?: RequestInit) => {
+      if (url.endsWith('/me')) return Promise.resolve(json({ admin: true, mfa_enrolled: true, step_up_expires_at: '2099-01-01T00:00:00Z', provisioned: true }));
+      if (url.endsWith('/profiles')) return Promise.resolve(json({ profiles: [profileA, profileB] }));
+      if (url.endsWith('/routes/chat/activate')) {
+        activationBody = JSON.parse(String(init?.body));
+        route = { ...route, profile_id: 'p2', profile_name: 'Second approved route', revision: 'r2', model_id: 'second-model', version: 6 };
+        return Promise.resolve(json(route));
+      }
+      if (url.endsWith('/routes')) return Promise.resolve(json({ routes: [route] }));
+      if (url.endsWith('/revisions')) return Promise.resolve(json({ revisions }));
+      if (url.endsWith('/audit')) return Promise.resolve(json({ events: [] }));
+      if (url.endsWith('/fallback')) return Promise.resolve(json({ policies: [] }));
+      if (url.endsWith('/usage')) return Promise.resolve(json({ usage: [] }));
+      return Promise.resolve(json({}));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    await act(async () => { root.render(<AiProviderAdminPanel locale="en-US" csrfToken="csrf" />); }); await settle();
+    const routeCard = host.querySelector<HTMLElement>('#activate-chat')?.closest('.provider-admin-route');
+    expect(routeCard?.textContent).toContain('Qwen profile');
+    const selector = host.querySelector<HTMLSelectElement>('#activate-chat')!;
+    await act(async () => { selector.value = 'r2'; selector.dispatchEvent(new Event('change', { bubbles: true })); });
+    const switchButton = [...routeCard!.querySelectorAll<HTMLButtonElement>('button')].find(button => button.textContent === 'Switch active route')!;
+    expect(switchButton.disabled).toBe(false);
+    await act(async () => { switchButton.click(); }); await settle();
+    expect(activationBody).toEqual({ revision: 'r2', expected_version: 5 });
+    expect(routeCard?.textContent).toContain('second-model');
+    expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith('/routes/chat/deactivate'))).toBe(false);
+  });
+
   it('distinguishes an unauthenticated request from an unavailable admin service', async () => {
     const fetchMock = vi.fn().mockResolvedValue(json({ error: { code: 'unauthenticated' } }, 401));
     vi.stubGlobal('fetch', fetchMock);

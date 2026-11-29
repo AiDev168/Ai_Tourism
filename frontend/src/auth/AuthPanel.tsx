@@ -58,12 +58,28 @@ const stagingEmailCopy = {
   },
 } as const;
 
-export function AuthPanel({ locale, onSessionChange }: { locale: Locale; onSessionChange?: (session: AuthSession | null) => void }) {
+const adminEntryCopy = {
+  'fa-IR': {
+    instruction: '\u0628\u0627 \u0647\u0645\u0627\u0646 \u062d\u0633\u0627\u0628 \u0645\u062f\u06cc\u0631\u06cc\u062a\u06cc \u062a\u0623\u06cc\u06cc\u062f\u0634\u062f\u0647\u0654 \u0645\u0648\u062c\u0648\u062f \u0648\u0627\u0631\u062f \u0634\u0648\u06cc\u062f. \u0627\u06cc\u0646 \u0635\u0641\u062d\u0647 \u062d\u0633\u0627\u0628 \u062a\u0627\u0632\u0647 \u0646\u0645\u06cc\u200c\u0633\u0627\u0632\u062f \u0648 \u06a9\u062f \u067e\u06cc\u0627\u0645\u06a9\u06cc \u062f\u0631\u062e\u0648\u0627\u0633\u062a \u0646\u0645\u06cc\u200c\u06a9\u0646\u062f.',
+    invalid: '\u0627\u06cc\u0645\u06cc\u0644 \u06cc\u0627 \u06af\u0630\u0631\u0648\u0627\u0698\u0647 \u0628\u0627 \u062d\u0633\u0627\u0628 \u0645\u0648\u062c\u0648\u062f \u0645\u0637\u0627\u0628\u0642\u062a \u0646\u062f\u0627\u0631\u062f. \u0646\u0627\u0645 \u06a9\u0627\u0631\u0628\u0631\u06cc \u0648 \u06af\u0630\u0631\u0648\u0627\u0698\u0647\u0654 \u0647\u0645\u06cc\u0646 \u062d\u0633\u0627\u0628 \u0631\u0627 \u0628\u0631\u0631\u0633\u06cc \u06a9\u0646\u06cc\u062f.',
+  },
+  'en-US': {
+    instruction: 'Sign in with your existing approved administrator account. This page does not create accounts or request SMS codes.',
+    invalid: 'The email or password did not match this existing account. Check the account details and try again.',
+  },
+  ar: {
+    instruction: '\u0633\u062c\u0651\u0644 \u0627\u0644\u062f\u062e\u0648\u0644 \u0628\u0627\u0644\u062d\u0633\u0627\u0628 \u0627\u0644\u0625\u062f\u0627\u0631\u064a \u0627\u0644\u0645\u0639\u062a\u0645\u062f \u0627\u0644\u0645\u0648\u062c\u0648\u062f. \u0644\u0627 \u062a\u064f\u0646\u0634\u0626 \u0647\u0630\u0647 \u0627\u0644\u0635\u0641\u062d\u0629 \u062d\u0633\u0627\u0628\u0627\u064b \u0648\u0644\u0627 \u062a\u0637\u0644\u0628 \u0631\u0645\u0632 SMS.',
+    invalid: '\u0644\u0645 \u064a\u062a\u0637\u0627\u0628\u0642 \u0627\u0644\u0628\u0631\u064a\u062f \u0623\u0648 \u0643\u0644\u0645\u0629 \u0627\u0644\u0645\u0631\u0648\u0631 \u0645\u0639 \u0627\u0644\u062d\u0633\u0627\u0628 \u0627\u0644\u0645\u0648\u062c\u0648\u062f. \u062a\u062d\u0642\u0642 \u0645\u0646 \u0627\u0644\u0628\u064a\u0627\u0646\u0627\u062a \u0648\u062d\u0627\u0648\u0644 \u0645\u0631\u0629 \u0623\u062e\u0631\u0649.',
+  },
+} as const;
+
+export function AuthPanel({ locale, onSessionChange, adminEntry = false }: { locale: Locale; onSessionChange?: (session: AuthSession | null) => void; adminEntry?: boolean }) {
   const copy = authMessages[locale];
   const localCopy = localOwnerMessages[locale];
   const stageCopy = stagingCopy[locale];
   const methodCopy = stagingMethodCopy[locale];
   const emailCopy = stagingEmailCopy[locale];
+  const adminCopy = adminEntryCopy[locale];
   const [session, setSession] = useState<AuthSession | null>(null);
   const [csrfToken, setCsrfToken] = useState('');
   const [phase, setPhase] = useState<Phase>('phone');
@@ -90,6 +106,10 @@ export function AuthPanel({ locale, onSessionChange }: { locale: Locale; onSessi
       if (active) {
         setCapabilities(value);
         setStagingFallback(value.methods.includes('staging_invite') && value.otp_delivery !== 'available');
+        if (adminEntry) {
+          setStagingMode('login');
+          setOpen(true);
+        }
       }
     }).catch(() => {
       if (active) setCapabilities({ methods: [], otp_delivery: 'unavailable', staging_email_signup: false });
@@ -106,7 +126,7 @@ export function AuthPanel({ locale, onSessionChange }: { locale: Locale; onSessi
       }
     });
     return () => { active = false; };
-  }, []);
+  }, [adminEntry]);
 
   useEffect(() => {
     if (!open || session) return;
@@ -183,19 +203,27 @@ export function AuthPanel({ locale, onSessionChange }: { locale: Locale; onSessi
       setStagingPassword('');
       setError(stagingMode === 'register'
         ? emailCopy.failed
+        : adminEntry && errorValue instanceof AuthApiError && errorValue.status === 401 ? adminCopy.invalid
         : errorValue instanceof AuthApiError && errorValue.status === 401 ? stageCopy.invalid : copy.genericError);
     } finally { setBusy(false); }
+  };
+
+  const resetSignedOutState = () => {
+    setSession(null); setCsrfToken(''); setPhase('phone'); setChallengeId(''); setCode(''); setOwnerMode(false);
+    setStagingMode('login'); setStagingFallback(Boolean(capabilities?.methods.includes('staging_invite') && capabilities.otp_delivery !== 'available'));
+    setStagingPassword(''); setInviteCode(''); setError(''); setNotice('');
+    if (adminEntry) setOpen(true);
+    onSessionChange?.(null);
   };
 
   const signOut = async () => {
     setBusy(true); setError('');
     try {
       await authApi.logout(csrfToken);
-      setSession(null); setCsrfToken(''); setPhase('phone'); setChallengeId(''); setCode(''); setOwnerMode(false);
-      onSessionChange?.(null);
+      resetSignedOutState();
     } catch (errorValue) {
       if (errorValue instanceof AuthApiError && errorValue.status === 401) {
-        setSession(null); setCsrfToken(''); onSessionChange?.(null);
+        resetSignedOutState();
       } else setError(copy.genericError);
     } finally { setBusy(false); }
   };
@@ -205,11 +233,10 @@ export function AuthPanel({ locale, onSessionChange }: { locale: Locale; onSessi
     setBusy(true); setError('');
     try {
       await authApi.deleteAccount(csrfToken);
-      setSession(null); setCsrfToken(''); setPhase('phone'); setChallengeId(''); setCode(''); setOwnerMode(false);
-      onSessionChange?.(null);
+      resetSignedOutState();
     } catch (errorValue) {
       if (errorValue instanceof AuthApiError && errorValue.status === 401) {
-        setSession(null); setCsrfToken(''); onSessionChange?.(null);
+        resetSignedOutState();
       } else setError(copy.genericError);
     } finally { setBusy(false); }
   };
@@ -228,6 +255,7 @@ export function AuthPanel({ locale, onSessionChange }: { locale: Locale; onSessi
         <div className="auth-overlay" onMouseDown={event => { if (event.target === event.currentTarget) setOpen(false); }}>
         <section className="auth-panel" role="dialog" aria-modal="true" aria-label={copy.signIn}>
           <button type="button" className="auth-dialog-close" onClick={() => setOpen(false)} aria-label={emailCopy.close}>×</button>
+          {adminEntry && <p role="note">{adminCopy.instruction}</p>}
           {capabilities?.methods.includes('local_owner') && (
             <button type="button" className="auth-owner-choice" aria-pressed={ownerMode}
               onClick={() => { setOwnerMode(value => !value); setError(''); setNotice(''); }}>
@@ -252,11 +280,11 @@ export function AuthPanel({ locale, onSessionChange }: { locale: Locale; onSessi
             <section aria-label={stageCopy.account}>
               {capabilities.otp_delivery !== 'available' && !capabilities.staging_email_signup && <p role="note">{stageCopy.smsUnavailable}</p>}
               {capabilities.otp_delivery === 'available' && <button type="button" className="auth-owner-choice" onClick={() => { setStagingFallback(false); setStagingMode('login'); setPhase('phone'); setChallengeId(''); setCode(''); setError(''); setNotice(''); }}>{methodCopy.useOtp}</button>}
-              {capabilities.staging_email_signup ? <nav className="auth-mode-switch" aria-label={stageCopy.account}>
+              {capabilities.staging_email_signup && !adminEntry ? <nav className="auth-mode-switch" aria-label={stageCopy.account}>
                 <button type="button" aria-pressed={stagingMode === 'login'} onClick={() => { setStagingMode('login'); setError(''); setStagingPassword(''); }}>{emailCopy.login}</button>
                 <button type="button" aria-pressed={stagingMode === 'register'} onClick={() => { setStagingMode('register'); setError(''); setStagingPassword(''); }}>{emailCopy.register}</button>
                 <button type="button" aria-pressed={stagingMode === 'redeem'} onClick={() => { setStagingMode('redeem'); setError(''); setStagingPassword(''); }}>{emailCopy.invite}</button>
-              </nav> : <button type="button" className="auth-owner-choice" onClick={() => { setStagingMode(value => value === 'login' ? 'redeem' : 'login'); setError(''); setNotice(''); setStagingPassword(''); }}>
+              </nav> : !adminEntry && <button type="button" className="auth-owner-choice" onClick={() => { setStagingMode(value => value === 'login' ? 'redeem' : 'login'); setError(''); setNotice(''); setStagingPassword(''); }}>
                 {stagingMode === 'login' ? stageCopy.switchToRedeem : stageCopy.switchToLogin}
               </button>}
               <form onSubmit={event => void submitStaging(event)}>

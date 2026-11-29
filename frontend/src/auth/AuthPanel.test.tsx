@@ -33,6 +33,41 @@ beforeEach(() => {
 afterEach(() => { act(() => root.unmount()); host.remove(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 describe('localized OTP panel', () => {
+  it('opens direct admin entry as existing-account sign-in and restores that mode after logout', async () => {
+    const adminSession = { user: { user_id: 'admin-qa', phone_e164: null, phone_verified: null, auth_method: 'staging_invite' }, csrf_token: 'csrf-admin' };
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(response({ methods: ['staging_invite'], otp_delivery: 'unavailable', staging_email_signup: true }))
+      .mockResolvedValueOnce(response({ error: { code: 'unauthenticated' } }, 401))
+      .mockResolvedValueOnce(response({ error: { code: 'unauthenticated' } }, 401))
+      .mockResolvedValueOnce(response(adminSession))
+      .mockResolvedValueOnce(response(undefined, 204));
+    vi.stubGlobal('fetch', fetchMock);
+    await act(async () => { root.render(<AuthPanel locale="en-US" adminEntry />); }); await settle();
+    expect(document.querySelector('[role="dialog"]')).not.toBeNull();
+    expect(document.querySelector('#auth-stage-email')).not.toBeNull();
+    expect(document.querySelector('#auth-stage-password')?.getAttribute('autocomplete')).toBe('current-password');
+    expect(document.body.textContent).toContain('Sign in with your existing approved administrator account');
+    expect(document.body.textContent).not.toContain('Create a pilot email account');
+    expect(document.querySelector('.auth-mode-switch')).toBeNull();
+
+    const email = document.querySelector<HTMLInputElement>('#auth-stage-email')!;
+    const password = document.querySelector<HTMLInputElement>('#auth-stage-password')!;
+    await act(async () => {
+      setInput(email, 'qa-admin@example.test'); setInput(password, 'wrong-private-password');
+      document.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    }); await settle();
+    expect(document.body.textContent).toContain('The email or password did not match this existing account.');
+    await act(async () => {
+      setInput(email, 'qa-admin@example.test'); setInput(password, 'qa-password-private');
+      document.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    }); await settle();
+    await act(async () => { [...document.querySelectorAll('button')].find(button => button.textContent === 'Sign out')!.click(); }); await settle();
+    expect(document.querySelector('[role="dialog"]')).not.toBeNull();
+    expect(document.querySelector('.auth-mode-switch')).toBeNull();
+    expect(document.querySelector<HTMLInputElement>('#auth-stage-password')?.value).toBe('');
+    expect(document.querySelector<HTMLInputElement>('#auth-stage-password')?.getAttribute('autocomplete')).toBe('current-password');
+  });
+
   it('requests a code, verifies it, restores session, and logs out with in-memory CSRF', async () => {
     const storageWrite = vi.fn();
     vi.stubGlobal('localStorage', { setItem: storageWrite });
