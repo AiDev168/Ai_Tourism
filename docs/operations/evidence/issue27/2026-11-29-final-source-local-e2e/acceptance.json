@@ -1,0 +1,163 @@
+{
+  "schema_version": 1,
+  "observed_at_utc": "2026-11-29T05:12:46Z",
+  "source_sha": "441165fb66a81e65ac622f50e23cd48dcfb2e1eb",
+  "browser": "Chromium 157.0.8103.40",
+  "journey": {
+    "provider": "lm_studio",
+    "model": "qwen3-8b-abliterated",
+    "route_type": "loopback_http",
+    "provider_handshake": "configured_model_found",
+    "invocation_attempts": 3,
+    "successful_invocations": 3,
+    "extraction_path": "llm",
+    "field_provenance": {
+      "destination": {
+        "status": "known",
+        "source": "llm",
+        "has_value": true
+      },
+      "origin": {
+        "status": "known",
+        "source": "llm",
+        "has_value": true
+      },
+      "relative_start_date": {
+        "status": "missing",
+        "source": "llm",
+        "has_value": false
+      },
+      "duration_days": {
+        "status": "known",
+        "source": "llm",
+        "has_value": true
+      },
+      "travel_dates": {
+        "status": "missing",
+        "source": "llm",
+        "has_value": false
+      },
+      "travelers": {
+        "status": "known",
+        "source": "llm",
+        "has_value": true
+      },
+      "budget": {
+        "status": "known",
+        "source": "llm",
+        "has_value": true
+      },
+      "interests": {
+        "status": "known",
+        "source": "llm",
+        "has_value": true
+      },
+      "soft_preferences": {
+        "status": "missing",
+        "source": "llm",
+        "has_value": false
+      },
+      "hard_constraints": {
+        "status": "missing",
+        "source": "fallback",
+        "has_value": false
+      },
+      "accessibility": {
+        "status": "missing",
+        "source": "fallback",
+        "has_value": false
+      },
+      "travel_difficulty": {
+        "status": "known",
+        "source": "llm",
+        "has_value": true
+      },
+      "weather_preferences": {
+        "status": "known",
+        "source": "llm",
+        "has_value": true
+      },
+      "local_cuisine": {
+        "status": "known",
+        "source": "llm",
+        "has_value": true
+      }
+    },
+    "correction_turn": true,
+    "manual_edit_preserved": true,
+    "traveler_profile_confirmation": "traveler_reviewed",
+    "recommendation_status": "needs_confirmation",
+    "recommendation_reason": "destination_identity_unresolved",
+    "itinerary_generated": true,
+    "itinerary_status": "provisional_unverified",
+    "itinerary_edited": true,
+    "itinerary_persisted": true,
+    "itinerary_reopened_after_reauthentication": true
+  },
+  "company_workflow": {
+    "test_data": "isolated synthetic QA tenants only",
+    "eligible_recipients": 2,
+    "traveler_share_consent_and_deduplication": true,
+    "protected_request_and_itinerary_views": {
+      "request": true,
+      "itinerary": true,
+      "revision": 2
+    },
+    "cross_tenant_denial": true,
+    "company_proposals": {
+      "acceptedAsRequested": true,
+      "counterOffer": true,
+      "travelerAcceptedCounterOffer": true,
+      "travelerTripUnchanged": true
+    },
+    "revisions": 2
+  },
+  "database": {
+    "engine": "PostgreSQL 17",
+    "isolated_disposable_database": true,
+    "identity_marker_validated": true,
+    "persisted_trip": true,
+    "live_database_touched": false
+  },
+  "privacy": {
+    "raw_prompt_in_report": false,
+    "credentials_or_tokens_in_report": false,
+    "real_catalogue_publication": false,
+    "test_fixture_catalogue_overrides_scoped_to_disposable_run": true
+  },
+  "screenshots": [
+    "traveler-390.png",
+    "traveler-1440.png"
+  ],
+  "provider_admin_panel": {
+    "identity": "isolated QA provider administrator; no personal Owner credentials used",
+    "password_login_http": 200,
+    "provider_admin_me_http": 200,
+    "profiles_routes_revisions_audit_usage_fallback_http": 200,
+    "read_only_panel_loaded": true,
+    "profile_or_route_mutation_performed": false
+  },
+  "immutable_images": {
+    "workflow_run_id": 46225322258,
+    "workflow_url": "https://github.com/AiDev168/Ai_Tourism/actions/runs/46225322258",
+    "artifact_id": 15295412309,
+    "artifact_sha256": "9c082ca99ed3354507896d8a0afc515c1ee23a00d59a379629cb314ef7328a17",
+    "artifact_bytes": 326262847,
+    "image_archive_sha256": "ceb160700ee5d92bac47428451daf526fd33e75e4075ded0d9145d61bcd4ee0d",
+    "source_sha": "441165fb66a81e65ac622f50e23cd48dcfb2e1eb",
+    "platform": "linux/amd64",
+    "api_image_id": "sha256:8bb960fa0ba6ec52c35ce4ee1ec0df7d4c32b6a663656ca9e43c02479bf8e574",
+    "web_image_id": "sha256:4e117ca7b5595e297d60140f1bd4c5d112497948f97f1a353d6ecf33ab07b107",
+    "exact_sha_labels_verified": true,
+    "secret_scan": "pass"
+  },
+  "local_persistent_demo": {
+    "target": "task-owned isolated local OwnerAcceptance demo only",
+    "migration": "0028_server_ai_provider_actor_context",
+    "migration_checksum_verified": true,
+    "guarded_upgrade_repeat": "ALREADY_APPLIED; no DDL; PASS",
+    "initial_upgrade_invocation": "reported generic failure after 0028 was applied; cause not established",
+    "persistent_volume_preserved": true,
+    "no_live_vps_operation": true
+  }
+}
