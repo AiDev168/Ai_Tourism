@@ -223,6 +223,7 @@ def test_live_024_028_executor_is_fail_closed_and_never_reinitializes_database()
     assert 'com.docker.compose.project.environment_file' in source
     assert 'source "$release_dir/deploy/staging/compose-runtime.sh"' in source
     assert "CASE WHEN (SELECT rolsuper FROM pg_roles WHERE rolname=current_user) THEN 't' ELSE 'f' END" in source
+    assert source.count('docker exec -i "$db_id" psql -Xq -v ON_ERROR_STOP=1') >= 4
 
 
 def test_t01_deploy_uses_the_existing_v2_environment_and_checks_active_identity():

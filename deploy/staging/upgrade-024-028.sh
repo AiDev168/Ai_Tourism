@@ -128,7 +128,7 @@ cleanup_temporary_ddl_grants() {
   role_exists=$(docker exec "$db_id" psql -XqAt -v ON_ERROR_STOP=1 -U "$owner" -d "$database" -c \
     "SELECT EXISTS(SELECT 1 FROM pg_roles WHERE rolname='rahgard_pilot_ddl_owner')")
   if [[ "$role_exists" != t ]]; then ddl_owner_prepared=0; return 0; fi
-  docker exec "$db_id" psql -Xq -v ON_ERROR_STOP=1 -U "$owner" -d "$database" <<'SQL'
+  docker exec -i "$db_id" psql -Xq -v ON_ERROR_STOP=1 -U "$owner" -d "$database" <<'SQL'
 REVOKE CREATE ON DATABASE rahgard_pilot_vps_staging FROM rahgard_pilot_ddl_owner;
 REVOKE CREATE ON SCHEMA identity FROM rahgard_pilot_ddl_owner;
 REVOKE REFERENCES ON identity.users FROM rahgard_pilot_ddl_owner;
@@ -250,7 +250,7 @@ for index in "${!expected_pending[@]}"; do
   [[ -n "$migration_file" && -f "$migration_file" && ! -L "$migration_file" ]] || { echo "Migration source $migration_id is missing." >&2; exit 2; }
   [[ "$(sha256sum "$migration_file" | cut -d' ' -f1)" == "$migration_hash" ]] || { echo "Migration source hash changed for $migration_id." >&2; exit 2; }
   if [[ "$number" == 27 ]]; then
-    docker exec "$db_id" psql -Xq -v ON_ERROR_STOP=1 -U "$owner" -d "$database" <<'SQL'
+    docker exec -i "$db_id" psql -Xq -v ON_ERROR_STOP=1 -U "$owner" -d "$database" <<'SQL'
 DO $role$
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='rahgard_pilot_ddl_owner') THEN
@@ -268,7 +268,7 @@ END
 $role$;
 SQL
     ddl_owner_prepared=1
-    docker exec "$db_id" psql -Xq -v ON_ERROR_STOP=1 -U "$owner" -d "$database" <<'SQL'
+    docker exec -i "$db_id" psql -Xq -v ON_ERROR_STOP=1 -U "$owner" -d "$database" <<'SQL'
 GRANT CREATE ON DATABASE rahgard_pilot_vps_staging TO rahgard_pilot_ddl_owner;
 GRANT USAGE,CREATE ON SCHEMA identity TO rahgard_pilot_ddl_owner;
 GRANT REFERENCES ON identity.users TO rahgard_pilot_ddl_owner;
@@ -281,7 +281,7 @@ GRANT EXECUTE ON FUNCTION identity.has_platform_admin_capability(uuid),partner.c
 SQL
   elif [[ "$number" == 28 ]]; then
     ddl_owner_prepared=1
-    docker exec "$db_id" psql -Xq -v ON_ERROR_STOP=1 -U "$owner" -d "$database" <<'SQL'
+    docker exec -i "$db_id" psql -Xq -v ON_ERROR_STOP=1 -U "$owner" -d "$database" <<'SQL'
 GRANT USAGE ON SCHEMA system,partner,public TO rahgard_pilot_ddl_owner;
 GRANT SELECT,INSERT ON system.schema_migrations TO rahgard_pilot_ddl_owner;
 GRANT SELECT ON public.rahgard_private_pilot_marker TO rahgard_pilot_ddl_owner;
