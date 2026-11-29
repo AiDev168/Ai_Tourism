@@ -22,6 +22,7 @@ MIGRATION_024 = ROOT / "engineering/pilot/sql/024_partner_review_audit_actions.s
 MIGRATION_025 = ROOT / "engineering/pilot/sql/025_owner_control_center.sql"
 MIGRATION_026 = ROOT / "engineering/pilot/sql/026_platform_reviewer_mfa.sql"
 MIGRATION_027 = ROOT / "engineering/pilot/sql/027_server_ai_provider_admin.sql"
+MIGRATION_028 = ROOT / "engineering/pilot/sql/028_server_ai_provider_actor_context.sql"
 CAPABILITIES = {
     "organization_review": "partner",
     "service_review": "partner",
@@ -66,6 +67,9 @@ def _verify(conn, marker: str) -> tuple[str, str]:
                       (SELECT sha256 FROM system.schema_migrations WHERE migration_id='0025_owner_control_center') AS m25,
                       (SELECT sha256 FROM system.schema_migrations WHERE migration_id='0026_platform_reviewer_mfa') AS m26,
                       (SELECT sha256 FROM system.schema_migrations WHERE migration_id='0027_server_ai_provider_admin') AS m27,
+                      (SELECT sha256 FROM system.schema_migrations WHERE migration_id='0028_server_ai_provider_actor_context') AS m28,
+                      EXISTS(SELECT 1 FROM system.schema_migrations WHERE migration_id IN
+                             ('0014_local_owner_login','0015_ai_provider_admin')) AS has_legacy_admin_migrations,
                       (SELECT count(*) FROM system.schema_migrations) AS migration_count,
                       (SELECT max(migration_id) FROM system.schema_migrations) AS latest_migration"""
         ).fetchone()
@@ -73,6 +77,7 @@ def _verify(conn, marker: str) -> tuple[str, str]:
     expected_025 = hashlib.sha256(MIGRATION_025.read_bytes()).hexdigest()
     expected_026 = hashlib.sha256(MIGRATION_026.read_bytes()).hexdigest()
     expected_027 = hashlib.sha256(MIGRATION_027.read_bytes()).hexdigest()
+    expected_028 = hashlib.sha256(MIGRATION_028.read_bytes()).hexdigest()
     if state["database_name"] != DATABASE_NAME:
         raise ProvisioningError("database_name_mismatch")
     if not 170000 <= state["version_num"] < 180000 or state["server_port"] == 55433:
@@ -87,7 +92,12 @@ def _verify(conn, marker: str) -> tuple[str, str]:
         raise ProvisioningError("migration_checksum_mismatch")
     if (state["m27"] or "").strip() != expected_027:
         raise ProvisioningError("migration_checksum_mismatch")
-    if state["migration_count"] not in (26, 28) or state["latest_migration"] != "0027_server_ai_provider_admin":
+    if (state["m28"] or "").strip() != expected_028:
+        raise ProvisioningError("migration_checksum_mismatch")
+    if state["has_legacy_admin_migrations"]:
+        raise ProvisioningError("unsupported_legacy_admin_migrations")
+    if (state["migration_count"] != 27
+            or state["latest_migration"] != "0028_server_ai_provider_actor_context"):
         raise ProvisioningError("migration_ledger_mismatch")
     return str(state["database_name"]), str(state["database_role"])
 
