@@ -97,6 +97,10 @@ test -s "$release/scripts/ops/test_rahgard_web_image_pwa.sh" || {
   echo 'Release is missing the mandatory PWA image acceptance gate; current release was not changed.' >&2
   exit 2
 }
+test -s "$release/scripts/ops/rahgard_web_binding.py" || {
+  echo 'Release is missing the guarded Web loopback-binding validator; current release was not changed.' >&2
+  exit 2
+}
 bash "$release/scripts/ops/test_rahgard_web_image_pwa.sh" "rahgard-web:$sha" "$sha"
 
 # Do not change the release marker or current symlink until the candidate Web
@@ -123,7 +127,9 @@ done
 [[ "$(docker inspect -f '{{.Config.Image}}' "$web_id")" == "rahgard-web:$sha" ]]
 [[ "$(docker inspect -f '{{.State.Health.Status}}' "$db_id")" == healthy ]]
 "${compose[@]}" ps
-curl --fail --silent --show-error --max-time 10 "http://127.0.0.1:${RAHGARD_WEB_BIND_PORT:-18080}/" >/dev/null
+web_binding=$(docker inspect -f '{{json .NetworkSettings.Ports}}' "$web_id" \
+  | python3 "$release/scripts/ops/rahgard_web_binding.py")
+curl --fail --silent --show-error --max-time 10 "http://127.0.0.1:${web_binding}/" >/dev/null
 docker exec "$api_id" python -c 'import urllib.request; urllib.request.urlopen("http://127.0.0.1:8000/health/ready",timeout=5)'
 trap - EXIT
 printf 'PASS: application release %s is running; PostgreSQL named volume was preserved.\n' "$sha"
