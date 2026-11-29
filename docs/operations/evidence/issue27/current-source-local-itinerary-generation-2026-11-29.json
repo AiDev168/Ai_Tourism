@@ -1,0 +1,62 @@
+{
+    "evidence_kind":  "sanitized_direct_adapter_inference",
+    "observed_at_utc":  "2026-11-29",
+    "source_sha":  "1cb0acf740a5a1d3c4b3f687dc27f1be047fdf44",
+    "runtime":  "Windows local development process; direct current-source Chat adapter call",
+    "provider":  {
+                     "kind":  "lm_studio_local",
+                     "model":  "qwen3-8b-abliterated",
+                     "endpoint_class":  "loopback_http",
+                     "actual_provider_invocations":  4,
+                     "paid_remote_provider_used":  false
+                 },
+    "input_profile_categories":  [
+                                     "origin_and_destination",
+                                     "dates_and_matching_duration",
+                                     "traveler_count",
+                                     "budget_currency",
+                                     "interests"
+                                 ],
+    "generation":  [
+                       {
+                           "requested_days":  1,
+                           "returned_days":  1,
+                           "sequential":  true,
+                           "every_day_has_stop":  true,
+                           "stop_role":  "model_proposed",
+                           "status":  "provisional_unverified"
+                       },
+                       {
+                           "requested_days":  3,
+                           "returned_days":  3,
+                           "sequential":  true,
+                           "every_day_has_stop":  true,
+                           "stop_role":  "model_proposed",
+                           "status":  "provisional_unverified"
+                       },
+                       {
+                           "requested_days":  5,
+                           "returned_days":  5,
+                           "sequential":  true,
+                           "every_day_has_stop":  true,
+                           "stop_role":  "model_proposed",
+                           "status":  "provisional_unverified"
+                       },
+                       {
+                           "requested_days":  15,
+                           "returned_days":  15,
+                           "sequential":  true,
+                           "every_day_has_stop":  true,
+                           "stop_role":  "model_proposed",
+                           "status":  "provisional_unverified"
+                       }
+                   ],
+    "privacy":  {
+                    "prompts_or_generated_stop_names_stored":  false,
+                    "credentials_or_account_data_stored":  false
+                },
+    "scope_limitations":  [
+                              "This evidence proves real current-source provider inference and strict day-count validation through the adapter.",
+                              "It does not prove authenticated FastAPI persistence, browser edit/save/reopen, or Owner panel activation for this source SHA."
+                          ]
+}
