@@ -192,6 +192,7 @@ GRANT UPDATE(status,updated_at) ON knowledge.destinations TO rahgard_pilot_geo_e
         ("0025_owner_control_center", "025_owner_control_center.sql", {"0024": None}),
         ("0026_platform_reviewer_mfa", "026_platform_reviewer_mfa.sql", {"0024": None, "0025": None}),
         ("0027_server_ai_provider_admin", "027_server_ai_provider_admin.sql", {"0024": None, "0025": None, "0026": None}),
+        ("0028_server_ai_provider_actor_context", "028_server_ai_provider_actor_context.sql", {"0027": None}),
     ]
     for mid, filename, deps in chain:
         print(f"APPLY: {mid}", flush=True)
@@ -240,11 +241,11 @@ REVOKE USAGE ON SCHEMA public FROM rahgard_pilot_ddl_owner;
 
     count = scalar("SELECT count(*) FROM system.schema_migrations")
     latest = scalar("SELECT max(migration_id) FROM system.schema_migrations")
-    if count != "26" or latest != "0027_server_ai_provider_admin":
-        raise SystemExit("BLOCKED: runtime migration ledger differs from expected 26-row chain")
+    if count != "27" or latest != "0028_server_ai_provider_actor_context":
+        raise SystemExit("BLOCKED: runtime migration ledger differs from expected 27-row chain")
     if scalar("SELECT count(*) FROM knowledge.production_destinations") != "0":
         raise SystemExit("BLOCKED: unexpected published destination in clean owner demo")
-    print("PASS: isolated demo schema initialized; migrations=26; latest=0027; published destinations=0")
+    print("PASS: isolated demo schema initialized; migrations=27; latest=0028; published destinations=0")
 
 
 if __name__ == "__main__":

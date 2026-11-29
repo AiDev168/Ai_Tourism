@@ -283,6 +283,12 @@ function Status-Demo {
     }
   }
   if (Test-Path -LiteralPath $ReadyMarker) { Write-Host 'Schema initialization marker: complete (local demo only).' }
+  $dbId = (Compose @('ps','-q','db') | Out-String).Trim()
+  if ($LASTEXITCODE -eq 0 -and $dbId -match '^[a-f0-9]{64}$') {
+    $ledger = (& docker exec $dbId psql -X -q -A -t -U ai_tourism_owner -d rahgard_pilot_vps_staging -c "SELECT count(*)||':'||max(migration_id) FROM system.schema_migrations" 2>$null | Out-String).Trim()
+    if ($LASTEXITCODE -eq 0 -and $ledger -match '^\d+:[a-z0-9_]+$') { Write-Host "Local schema ledger: $ledger" }
+    else { Write-Host 'Local schema ledger: unavailable or unexpected.' }
+  } else { Write-Host 'Local schema ledger: database is not running.' }
   $code = (& curl.exe -k -sS -o NUL -w '%{http_code}' "https://localhost:$WebPort/health/live" 2>$null | Out-String).Trim()
   Write-Host "Local HTTPS health status: $code"
 }
@@ -365,11 +371,18 @@ function Upgrade-Demo {
     throw 'Database container/image/volume identity differs; preserving it without stopping services.'
   }
   $ledger = (& docker exec $dbId psql -X -q -A -t -U ai_tourism_owner -d rahgard_pilot_vps_staging -c "SELECT count(*)||':'||max(migration_id) FROM system.schema_migrations" | Out-String).Trim()
-  if ($LASTEXITCODE -ne 0 -or $ledger -notin @('25:0026_platform_reviewer_mfa','27:0026_platform_reviewer_mfa','26:0027_server_ai_provider_admin','28:0027_server_ai_provider_admin')) {
+  if ($LASTEXITCODE -ne 0 -or $ledger -notin @('25:0026_platform_reviewer_mfa','26:0027_server_ai_provider_admin','27:0028_server_ai_provider_actor_context')) {
     throw 'Local migration ledger is unexpected; preserving all services and database state.'
   }
-  if ($ledger -like '*0027_server_ai_provider_admin') {
-    Write-Host 'PASS: local migration 0027 is already applied; no DDL executed.'
+  $noLegacyMigrations = (& docker exec $dbId psql -X -q -A -t -U ai_tourism_owner -d rahgard_pilot_vps_staging -c "SELECT NOT EXISTS(SELECT 1 FROM system.schema_migrations WHERE migration_id IN ('0014_local_owner_login','0015_ai_provider_admin'))" | Out-String).Trim()
+  if ($LASTEXITCODE -ne 0 -or $noLegacyMigrations -ne 't') {
+    throw 'Legacy 0014/0015 ledger entries are unsupported by the local 0028 path; no service was stopped.'
+  }
+  if ($ledger -eq '27:0028_server_ai_provider_actor_context') {
+    $h28 = (Get-FileHash -LiteralPath (Join-Path $RepoRoot 'engineering\pilot\sql\028_server_ai_provider_actor_context.sql') -Algorithm SHA256).Hash.ToLowerInvariant()
+    $recorded = (& docker exec $dbId psql -X -q -A -t -U ai_tourism_owner -d rahgard_pilot_vps_staging -c "SELECT sha256 FROM system.schema_migrations WHERE migration_id='0028_server_ai_provider_actor_context'" | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or $recorded -ne $h28) { throw 'Migration 0028 checksum differs; preserving all services and database state.' }
+    Write-Host 'PASS: local migration 0028 checksum is current; no DDL executed.'
     return
   }
   # Stop only the exact managed app processes, then stop and restart the same
@@ -382,14 +395,18 @@ function Upgrade-Demo {
   $env:RAHGARD_DEMO_DB_CONTAINER = $container
   $env:RAHGARD_PILOT_DATABASE_MARKER = (Get-Content -LiteralPath $markerPath -Raw).Trim()
   try {
-    & uv run --project $RepoRoot python (Join-Path $PSScriptRoot 'upgrade_0027.py')
-    if ($LASTEXITCODE -ne 0) { throw 'Guarded local migration failed. The persistent local volume was preserved; do not reset it.' }
+    if ($ledger -like '*0026_platform_reviewer_mfa') {
+      & uv run --project $RepoRoot python (Join-Path $PSScriptRoot 'upgrade_0027.py')
+      if ($LASTEXITCODE -ne 0) { throw 'Guarded local migration 0027 failed. The persistent local volume was preserved; do not reset it.' }
+    }
+    & uv run --project $RepoRoot python (Join-Path $PSScriptRoot 'upgrade_0028.py')
+    if ($LASTEXITCODE -ne 0) { throw 'Guarded local migration 0028 failed. The persistent local volume was preserved; do not reset it.' }
   } finally {
     Remove-Item Env:RAHGARD_DEMO_DB_CONTAINER -ErrorAction SilentlyContinue
     Remove-Item Env:RAHGARD_PILOT_DATABASE_MARKER -ErrorAction SilentlyContinue
   }
   Start-Demo
-  Write-Host 'PASS: Issue 27 local demo upgraded additively through migration 0027; existing PostgreSQL volume preserved.' -ForegroundColor Green
+  Write-Host 'PASS: Issue 27 local demo upgraded additively through migration 0028; existing PostgreSQL volume preserved.' -ForegroundColor Green
 }
 
 switch ($Action) {
