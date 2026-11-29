@@ -111,7 +111,9 @@ def _write_encrypted_test_archive(tmp_path: Path) -> tuple[Path, Path]:
     archive_dir.mkdir()
     key_dir.mkdir()
     archive = archive_dir / "test.dump.enc"
-    password = secrets.token_bytes(32)
+    # Match capture_rahgard_0023_backup.py: OpenSSL receives the 64-byte ASCII
+    # hex passphrase, while the protected sidecar stores the same text.
+    password = secrets.token_hex(32).encode("ascii")
     salt = secrets.token_bytes(8)
     material = PBKDF2HMAC(algorithm=hashes.SHA256(), length=48, salt=salt, iterations=600_000).derive(password)
     padder = padding.PKCS7(algorithms.AES.block_size).padder()
@@ -126,7 +128,7 @@ def _write_encrypted_test_archive(tmp_path: Path) -> tuple[Path, Path]:
         f"{hmac.digest(key, encrypted, 'sha256').hex()}  {archive.name}\n", encoding="ascii"
     )
     (key_dir / (archive.name + ".hmac-key")).write_bytes(key)
-    (key_dir / (archive.name + ".passphrase")).write_text(password.hex() + "\n", encoding="ascii")
+    (key_dir / (archive.name + ".passphrase")).write_bytes(password + b"\n")
     return archive, key_dir
 
 

@@ -110,17 +110,20 @@ def decrypt(args: argparse.Namespace) -> tuple[bytes, str]:
         sidecar[0], hmac.digest(key, encrypted, "sha256").hex()
     ):
         raise ValueError("Encrypted archive authentication failed")
-    # The backup writer deliberately sends 32 random binary bytes to OpenSSL
-    # through an inherited pipe. Its separately protected sidecar stores the
-    # ASCII hex encoding. OpenSSL's `-pass file:` interface cannot represent
-    # arbitrary binary passphrases on Windows, so derive the exact OpenSSL enc
-    # key/IV here instead of converting the passphrase or weakening the format.
+    # The backup writer generates a 32-byte random value and passes its
+    # 64-character ASCII hex representation to OpenSSL (`-pass fd:`). The
+    # protected sidecar stores that same representation. OpenSSL derives its
+    # encryption key from those ASCII bytes; decoding them to 32 raw bytes
+    # would authenticate the backup but make a valid archive undecryptable.
     encoded_password = (key_root / (path.name + ".passphrase")).read_bytes().strip()
     try:
-        password_bytes = bytes.fromhex(encoded_password.decode("ascii"))
+        password_text = encoded_password.decode("ascii")
     except (UnicodeDecodeError, ValueError) as error:
         raise ValueError("Invalid encrypted archive passphrase encoding") from error
-    if len(password_bytes) != 32 or not encrypted.startswith(b"Salted__") or len(encrypted) < 32:
+    if len(password_text) != 64 or not re.fullmatch(r"[0-9a-f]{64}", password_text):
+        raise ValueError("Invalid encrypted archive passphrase encoding")
+    password_bytes = encoded_password
+    if not encrypted.startswith(b"Salted__") or len(encrypted) < 32:
         raise ValueError("Invalid encrypted archive envelope")
     salt = encrypted[8:16]
     material = PBKDF2HMAC(
