@@ -41,7 +41,7 @@ current="$(readlink -f "$root/current")"
   echo 'Current release identity changed or is outside the managed releases directory.' >&2; exit 2;
 }
 
-source "$current/deploy/staging/compose-runtime.sh"
+source "$release_dir/deploy/staging/compose-runtime.sh"
 compose=()
 rahgard_compose_init "$env_file" "$current" compose
 ids=()

@@ -221,6 +221,7 @@ def test_live_024_028_executor_is_fail_closed_and_never_reinitializes_database()
     assert "initialize-db.sh" not in source
     assert 'env_file="${RAHGARD_DEPLOY_ENV_FILE:-$root/.env}"' in source
     assert 'com.docker.compose.project.environment_file' in source
+    assert 'source "$release_dir/deploy/staging/compose-runtime.sh"' in source
 
 
 def test_t01_deploy_uses_the_existing_v2_environment_and_checks_active_identity():
