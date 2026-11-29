@@ -1,4 +1,4 @@
-# Rahgard Issue 27 ? final-source local acceptance (2026-11-29)
+# Rahgard Issue 27 - final-source local acceptance (2026-11-29)
 
 This sanitized evidence is for exact source SHA `441165fb66a81e65ac622f50e23cd48dcfb2e1eb`. The authenticated Chromium journey used real FastAPI, disposable PostgreSQL 17, and the actual local LM Studio Qwen route. It proves three successful model invocations, LLM-sourced semantic fields, a correction turn, manual edit preservation, a provisional-unverified itinerary, save/reopen after reauthentication, and isolated synthetic-company request/proposal/tenant checks. The approved catalogue remained empty; no catalogue item was published.
 
