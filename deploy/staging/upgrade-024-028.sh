@@ -91,7 +91,7 @@ PY
 marker=$(cat "$root/state/database-marker")
 [[ "$marker" =~ ^[a-fA-F0-9]{48}$ ]] || { echo 'Protected DB marker format is invalid.' >&2; exit 2; }
 db_identity=$(docker exec "$db_id" psql -XqAt -U "$owner" -d "$database" -c \
-  "SELECT current_database()||'|'||current_setting('server_version_num')::int/10000||'|'||current_user||'|'||(SELECT count(*) FROM public.rahgard_private_pilot_marker)||'|'||(SELECT min(marker_value) FROM public.rahgard_private_pilot_marker)||'|'||(SELECT rolsuper FROM pg_roles WHERE rolname=current_user)")
+  "SELECT current_database()||'|'||current_setting('server_version_num')::int/10000||'|'||current_user||'|'||(SELECT count(*) FROM public.rahgard_private_pilot_marker)||'|'||(SELECT min(marker_value) FROM public.rahgard_private_pilot_marker)||'|'||(CASE WHEN (SELECT rolsuper FROM pg_roles WHERE rolname=current_user) THEN 't' ELSE 'f' END)")
 [[ "$db_identity" == "${database}|17|${owner}|1|${marker}|t" ]] || { echo 'Database name/version/role/marker or privileged migrator identity mismatch.' >&2; exit 2; }
 
 backup="$root/backups/$backup_name"
