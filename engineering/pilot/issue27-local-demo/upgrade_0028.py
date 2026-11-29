@@ -67,6 +67,39 @@ def assert_database_identity() -> None:
         raise SystemExit("BLOCKED: local database marker mismatch")
 
 
+def privilege_check_sql() -> str:
+    """Check required grants while treating the optional publisher role safely.
+
+    Some local demo databases predate the optional geo publisher role. Passing
+    its name directly to has_function_privilege raises SQLSTATE 42704 after the
+    migration has committed. An absent role cannot hold EXECUTE, so only check
+    that privilege when the role exists.
+    """
+    return (
+        "SELECT has_function_privilege((SELECT pg_get_userbyid(proowner) FROM pg_proc "
+        "WHERE oid='identity.has_ai_provider_admin_capability(uuid)'::regprocedure),"
+        "'partner.current_actor_id()','EXECUTE') AND "
+        "has_function_privilege((SELECT pg_get_userbyid(proowner) FROM pg_proc "
+        "WHERE oid='identity.has_ai_provider_admin_capability(uuid)'::regprocedure),"
+        "'identity.has_platform_admin_capability(uuid)','EXECUTE') AND "
+        "has_function_privilege('ai_tourism_app','partner.current_actor_id()','EXECUTE') AND "
+        "NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='rahgard_pilot_geo_publisher' "
+        "AND has_function_privilege(rolname,'partner.current_actor_id()','EXECUTE'))"
+    )
+
+
+def verify_applied_postconditions(expected_checksum: str) -> None:
+    final_ledger = scalar("SELECT count(*)||':'||max(migration_id) FROM system.schema_migrations")
+    recorded = scalar(
+        "SELECT sha256 FROM system.schema_migrations "
+        "WHERE migration_id='0028_server_ai_provider_actor_context'"
+    )
+    if final_ledger != "27:0028_server_ai_provider_actor_context" or recorded != expected_checksum:
+        raise SystemExit("BLOCKED: migration 0028 ledger/checksum verification failed")
+    if scalar(privilege_check_sql()) != "t":
+        raise SystemExit("BLOCKED: migration 0028 least-privilege checks failed")
+
+
 def apply_or_verify() -> str:
     migration_dir = ROOT / "engineering" / "pilot" / "sql"
     target = migration_dir / "028_server_ai_provider_actor_context.sql"
@@ -81,6 +114,7 @@ def apply_or_verify() -> str:
     except ValueError as error:
         raise SystemExit(f"BLOCKED: {error}") from None
     if decision == "already_applied":
+        verify_applied_postconditions(expected)
         return "ALREADY_APPLIED: migration 0028 checksum verified; NO DDL"
     if scalar("SELECT EXISTS(SELECT 1 FROM system.schema_migrations WHERE migration_id IN ('0014_local_owner_login','0015_ai_provider_admin'))") != "f":
         raise SystemExit("BLOCKED: legacy migration IDs are present; NO DDL")
@@ -129,24 +163,10 @@ def apply_or_verify() -> str:
         "(SELECT count(*) FROM conversation.conversations)||':'||"
         "(SELECT count(*) FROM partner.organizations)"
     )
-    final_ledger = scalar("SELECT count(*)||':'||max(migration_id) FROM system.schema_migrations")
-    recorded = scalar("SELECT sha256 FROM system.schema_migrations WHERE migration_id='0028_server_ai_provider_actor_context'")
-    grants = scalar(
-        "SELECT has_function_privilege((SELECT pg_get_userbyid(proowner) FROM pg_proc "
-        "WHERE oid='identity.has_ai_provider_admin_capability(uuid)'::regprocedure),"
-        "'partner.current_actor_id()','EXECUTE') AND "
-        "has_function_privilege((SELECT pg_get_userbyid(proowner) FROM pg_proc "
-        "WHERE oid='identity.has_ai_provider_admin_capability(uuid)'::regprocedure),"
-        "'identity.has_platform_admin_capability(uuid)','EXECUTE') AND "
-        "has_function_privilege('ai_tourism_app','partner.current_actor_id()','EXECUTE') AND "
-        "NOT has_function_privilege('rahgard_pilot_geo_publisher','partner.current_actor_id()','EXECUTE')"
-    )
-    if final_ledger != "27:0028_server_ai_provider_actor_context" or recorded != expected:
-        raise SystemExit("BLOCKED: migration 0028 ledger/checksum verification failed")
     if before != after:
         raise SystemExit("BLOCKED: application row-count preservation check failed")
-    if grants != "t":
-        raise SystemExit("BLOCKED: migration 0028 least-privilege checks failed")
+    verify_applied_postconditions(expected)
+    final_ledger = scalar("SELECT count(*)||':'||max(migration_id) FROM system.schema_migrations")
     return f"PASS: migration 0028 checksum={expected}; ledger={final_ledger}; application_counts_preserved"
 
 

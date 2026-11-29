@@ -57,3 +57,33 @@ def test_owner_demo_upgrade_has_a_separate_0028_step() -> None:
     assert "upgrade_0028.py" in source
     assert "27:0028_server_ai_provider_actor_context" in source
     assert "0028 checksum is current; no DDL executed." in source
+
+
+def test_optional_geo_publisher_role_is_checked_only_when_it_exists() -> None:
+    sql = MODULE.privilege_check_sql()
+    assert "NOT EXISTS (SELECT 1 FROM pg_roles" in sql
+    assert "rolname='rahgard_pilot_geo_publisher'" in sql
+    assert "has_function_privilege(rolname,'partner.current_actor_id()','EXECUTE')" in sql
+    assert "has_function_privilege('rahgard_pilot_geo_publisher'" not in sql
+
+
+def test_already_applied_0028_path_rechecks_postconditions_without_ddl(monkeypatch) -> None:
+    expected = MODULE.sha(ROOT / "engineering/pilot/sql/028_server_ai_provider_actor_context.sql")
+    observed: list[str] = []
+
+    def fake_scalar(sql: str) -> str:
+        observed.append(sql)
+        if "count(*)||':'||max(migration_id)" in sql:
+            return "27:0028_server_ai_provider_actor_context"
+        if "WHERE migration_id='0028_server_ai_provider_actor_context'" in sql:
+            return expected
+        if "NOT EXISTS (SELECT 1 FROM pg_roles" in sql:
+            return "t"
+        raise AssertionError("unexpected SQL in already-applied verification")
+
+    monkeypatch.setattr(MODULE, "scalar", fake_scalar)
+    result = MODULE.apply_or_verify()
+
+    assert result == "ALREADY_APPLIED: migration 0028 checksum verified; NO DDL"
+    assert any("pg_roles" in sql for sql in observed)
+    assert len(observed) == 5
