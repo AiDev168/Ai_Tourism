@@ -6,6 +6,7 @@ umask 077
 root=/opt/rahgard-staging
 database=rahgard_pilot_vps_staging
 owner=ai_tourism_owner
+env_file="${RAHGARD_DEPLOY_ENV_FILE:-$root/.env}"
 expected_current_sha="${1:-}"
 target_sha="${2:-}"
 backup_name="${3:-}"
@@ -27,7 +28,10 @@ rehearsal_evidence="${8:-}"
 
 release_dir="$(cd -- "$(dirname -- "$0")/../.." && pwd -P)"
 [[ "$(cat "$release_dir/RELEASE_COMMIT")" == "$target_sha" ]] || { echo 'Target source marker mismatch.' >&2; exit 2; }
-[[ -s "$root/.env" && -f "$root/state/database-marker" && ! -L "$root/state/database-marker" \
+[[ "$env_file" == "$root/.env" || "$env_file" == "$root/.env.v2" ]] || {
+  echo 'Deployment environment file must be the protected staging .env or .env.v2.' >&2; exit 2;
+}
+[[ -s "$env_file" && -f "$env_file" && ! -L "$env_file" && -f "$root/state/database-marker" && ! -L "$root/state/database-marker" \
   && -f "$root/state/database-initialization-complete" && ! -L "$root/state/database-initialization-complete" ]] || {
   echo 'Protected pilot state is incomplete.' >&2; exit 2;
 }
@@ -39,7 +43,7 @@ current="$(readlink -f "$root/current")"
 
 source "$current/deploy/staging/compose-runtime.sh"
 compose=()
-rahgard_compose_init "$root/.env" "$current" compose
+rahgard_compose_init "$env_file" "$current" compose
 ids=()
 for service in db api web; do
   mapfile -t ids < <("${compose[@]}" ps -q "$service")
@@ -49,6 +53,11 @@ for service in db api web; do
   }
   case "$service" in db) db_id=${ids[0]} ;; api) api_id=${ids[0]} ;; web) web_id=${ids[0]} ;; esac
 done
+for active_id in "$api_id" "$web_id"; do
+  [[ "$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project.environment_file"}}' "$active_id")" == "$env_file" ]] || {
+    echo 'Running API/Web environment-file identity differs from the selected protected deployment config.' >&2; exit 2;
+  }
+done
 [[ "$(docker inspect -f '{{.Name}}' "$db_id" | sed 's#^/##')" == rahgard-staging-db-1 \
   && "$(docker inspect -f '{{.Config.Image}}' "$db_id")" == rahgard-postgres:17-postgis36-vector087 \
   && "$(docker inspect -f '{{.Config.Image}}' "$api_id")" == rahgard-api:9b5b07d0786578abdfac56848baf3c6d1260832e \
@@ -57,7 +66,7 @@ done
 }
 [[ "$(docker inspect -f '{{.State.Health.Status}}' "$db_id")" == healthy ]] || { echo 'PG17 is unhealthy.' >&2; exit 2; }
 volume=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/var/lib/postgresql/data"}}{{.Type}}|{{.Name}}{{end}}{{end}}' "$db_id")
-expected_volume=$(sed -n 's/^RAHGARD_PG_VOLUME=//p' "$root/.env" | tail -n 1 | tr -d '\r')
+expected_volume=$(sed -n 's/^RAHGARD_PG_VOLUME=//p' "$env_file" | tail -n 1 | tr -d '\r')
 expected_volume=${expected_volume:-rahgard_staging_pgdata}
 [[ "$volume" == "volume|$expected_volume" ]] || { echo 'Persistent PG volume identity mismatch.' >&2; exit 2; }
 

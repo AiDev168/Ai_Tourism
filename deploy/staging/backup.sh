@@ -2,6 +2,13 @@
 set -Eeuo pipefail
 umask 077
 root=/opt/rahgard-staging
+env_file="${RAHGARD_DEPLOY_ENV_FILE:-$root/.env}"
+[[ "$env_file" == "$root/.env" || "$env_file" == "$root/.env.v2" ]] || {
+  echo 'Backup environment file must be the protected staging .env or .env.v2.' >&2; exit 2;
+}
+[[ -s "$env_file" && -f "$env_file" && ! -L "$env_file" ]] || {
+  echo 'Protected backup environment is unavailable.' >&2; exit 2;
+}
 test -s "$root/secrets/backup_encryption_passphrase" || {
   echo 'Create a strong backup_encryption_passphrase file through the protected operator channel first.' >&2; exit 2;
 }
@@ -14,7 +21,7 @@ test -s "$root/secrets/portable_bundle_hmac_key" || {
 current=$(readlink -f "$root/current")
 source "$current/deploy/staging/compose-runtime.sh"
 compose=()
-rahgard_compose_init "$root/.env" "$current" compose
+rahgard_compose_init "$env_file" "$current" compose
 db_owner=ai_tourism_owner
 db_name=rahgard_pilot_vps_staging
 stamp=$(date -u +%Y%m%dT%H%M%SZ)

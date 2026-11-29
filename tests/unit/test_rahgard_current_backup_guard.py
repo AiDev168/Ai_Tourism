@@ -219,6 +219,18 @@ def test_live_024_028_executor_is_fail_closed_and_never_reinitializes_database()
     assert "docker compose down -v" not in source
     assert "drop database" not in source.lower()
     assert "initialize-db.sh" not in source
+    assert 'env_file="${RAHGARD_DEPLOY_ENV_FILE:-$root/.env}"' in source
+    assert 'com.docker.compose.project.environment_file' in source
+
+
+def test_t01_deploy_uses_the_existing_v2_environment_and_checks_active_identity():
+    deploy = (ROOT / "deploy/staging/deploy.sh").read_text(encoding="utf-8")
+    backup = (ROOT / "deploy/staging/backup.sh").read_text(encoding="utf-8")
+    for source in (deploy, backup):
+        assert 'env_file="${RAHGARD_DEPLOY_ENV_FILE:-$root/.env}"' in source
+        assert '"$root/.env.v2"' in source
+    assert 'com.docker.compose.project.environment_file' in deploy
+    assert 'rahgard_compose_init "$env_file" "$release" compose' in deploy
 
 
 def test_catalog_comparison_allows_only_additive_constraints_indexes_and_foreign_keys():

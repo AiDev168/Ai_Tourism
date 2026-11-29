@@ -6,8 +6,12 @@ sha="${1:-}"
 [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo 'Usage: deploy.sh <tested-commit-sha>' >&2; exit 2; }
 release="$root/releases/$sha"
 test "$(cat "$release/RELEASE_COMMIT")" = "$sha"
-test -s "$root/.env"
-build_images=$(sed -n 's/^RAHGARD_BUILD_IMAGES=//p' "$root/.env" | tail -1)
+env_file="${RAHGARD_DEPLOY_ENV_FILE:-$root/.env}"
+[[ "$env_file" == "$root/.env" || "$env_file" == "$root/.env.v2" ]] || {
+  echo 'Deployment environment file must be the protected staging .env or .env.v2.' >&2; exit 2;
+}
+[[ -s "$env_file" && -f "$env_file" && ! -L "$env_file" ]] || { echo 'Protected deployment environment is unavailable.' >&2; exit 2; }
+build_images=$(sed -n 's/^RAHGARD_BUILD_IMAGES=//p' "$env_file" | tail -1)
 build_images="${build_images:-true}"
 build_images="${build_images%$'\r'}"
 state="$root/state"
@@ -20,18 +24,25 @@ if [[ -L "$root/current" ]]; then
   previous=$(readlink -f "$root/current")
   previous_sha=$(cat "$previous/RELEASE_COMMIT")
   [[ "$previous_sha" =~ ^[0-9a-f]{40}$ ]]
-  rahgard_compose_init "$root/.env" "$previous" previous_compose
+  rahgard_compose_init "$env_file" "$previous" previous_compose
   db_id=$("${previous_compose[@]}" ps -q db)
   [[ -n "$db_id" && "$(docker inspect -f '{{.State.Running}}' "$db_id")" == true ]]
   [[ "$(docker inspect -f '{{.State.Health.Status}}' "$db_id")" == healthy ]]
   [[ "$(docker inspect -f '{{.Config.Image}}' "$db_id")" == 'rahgard-postgres:17-postgis36-vector087' ]]
   volume_name=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/var/lib/postgresql/data"}}{{.Type}}|{{.Name}}{{end}}{{end}}' "$db_id")
-  expected_volume=$(sed -n 's/^RAHGARD_PG_VOLUME=//p' "$root/.env" | tail -1)
+  expected_volume=$(sed -n 's/^RAHGARD_PG_VOLUME=//p' "$env_file" | tail -1)
   expected_volume="${expected_volume:-rahgard_staging_pgdata}"
   expected_volume="${expected_volume%$'\r'}"
   [[ "$volume_name" == "volume|$expected_volume" ]] || {
     echo 'Existing PostgreSQL data volume identity is unexpected; refusing application upgrade.' >&2; exit 2;
   }
+  for service in api web; do
+    active_id=$("${previous_compose[@]}" ps -q "$service")
+    [[ -n "$active_id" && "$(docker inspect -f '{{.State.Running}}|{{.State.Health.Status}}' "$active_id")" == 'true|healthy' \
+      && "$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project.environment_file"}}' "$active_id")" == "$env_file" ]] || {
+      echo "The active $service container is unhealthy or uses a different protected environment file." >&2; exit 2;
+    }
+  done
 else
   echo 'No current release exists; this guarded upgrade requires an initialized running pilot.' >&2
   exit 2
@@ -40,15 +51,15 @@ fi
 set_release_sha() {
   local value="$1"
   [[ "$value" =~ ^[0-9a-f]{40}$ ]]
-  if grep -q '^RAHGARD_RELEASE_SHA=' "$root/.env"; then
-    sed -i "s/^RAHGARD_RELEASE_SHA=.*/RAHGARD_RELEASE_SHA=$value/" "$root/.env"
+  if grep -q '^RAHGARD_RELEASE_SHA=' "$env_file"; then
+    sed -i "s/^RAHGARD_RELEASE_SHA=.*/RAHGARD_RELEASE_SHA=$value/" "$env_file"
   else
-    printf 'RAHGARD_RELEASE_SHA=%s\n' "$value" >> "$root/.env"
+    printf 'RAHGARD_RELEASE_SHA=%s\n' "$value" >> "$env_file"
   fi
-  chmod 0600 "$root/.env"
+  chmod 0600 "$env_file"
 }
 compose=()
-rahgard_compose_init "$root/.env" "$release" compose
+rahgard_compose_init "$env_file" "$release" compose
 next="$root/.current-$sha"
 rollback() {
   local status=$?
