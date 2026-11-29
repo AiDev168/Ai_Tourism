@@ -1,0 +1,151 @@
+{
+  "schema_version": 1,
+  "observed_at_utc": "2026-11-29T05:41:54Z",
+  "source_sha": "a6a18d5ccd5f0dae8c95d6f65fe5a6d57c0f72ba",
+  "browser": "Chromium 157.0.8103.40",
+  "journey": {
+    "provider": "lm_studio",
+    "model": "qwen3-8b-abliterated",
+    "route_type": "loopback_http",
+    "provider_handshake": "configured_model_found",
+    "invocation_attempts": 3,
+    "successful_invocations": 3,
+    "extraction_path": "llm",
+    "field_provenance": {
+      "destination": {
+        "status": "known",
+        "source": "llm",
+        "has_value": true
+      },
+      "origin": {
+        "status": "known",
+        "source": "llm",
+        "has_value": true
+      },
+      "relative_start_date": {
+        "status": "missing",
+        "source": "llm",
+        "has_value": false
+      },
+      "duration_days": {
+        "status": "known",
+        "source": "llm",
+        "has_value": true
+      },
+      "travel_dates": {
+        "status": "missing",
+        "source": "llm",
+        "has_value": false
+      },
+      "travelers": {
+        "status": "known",
+        "source": "llm",
+        "has_value": true
+      },
+      "budget": {
+        "status": "known",
+        "source": "llm",
+        "has_value": true
+      },
+      "interests": {
+        "status": "known",
+        "source": "llm",
+        "has_value": true
+      },
+      "soft_preferences": {
+        "status": "missing",
+        "source": "llm",
+        "has_value": false
+      },
+      "hard_constraints": {
+        "status": "missing",
+        "source": "fallback",
+        "has_value": false
+      },
+      "accessibility": {
+        "status": "missing",
+        "source": "fallback",
+        "has_value": false
+      },
+      "travel_difficulty": {
+        "status": "known",
+        "source": "llm",
+        "has_value": true
+      },
+      "weather_preferences": {
+        "status": "known",
+        "source": "llm",
+        "has_value": true
+      },
+      "local_cuisine": {
+        "status": "known",
+        "source": "llm",
+        "has_value": true
+      }
+    },
+    "correction_turn": true,
+    "manual_edit_preserved": true,
+    "traveler_profile_confirmation": "traveler_reviewed",
+    "recommendation_status": "needs_confirmation",
+    "recommendation_reason": "destination_identity_unresolved",
+    "itinerary_generated": true,
+    "itinerary_status": "provisional_unverified",
+    "itinerary_edited": true,
+    "itinerary_persisted": true,
+    "itinerary_reopened_after_reauthentication": true
+  },
+  "company_workflow": {
+    "test_data": "isolated synthetic QA tenants only",
+    "eligible_recipients": 2,
+    "share_deduplicated": true,
+    "protected_request_and_itinerary_views": {
+      "request": true,
+      "itinerary": true,
+      "revision": 2
+    },
+    "cross_tenant_denial": true,
+    "company_proposals": {
+      "acceptedAsRequested": true,
+      "counterOffer": true,
+      "travelerAcceptedCounterOffer": true,
+      "travelerTripUnchanged": true
+    },
+    "revision_count": 2
+  },
+  "database": {
+    "engine": "PostgreSQL 17",
+    "isolated_disposable_database": true,
+    "identity_marker_validated": true,
+    "trip_persisted": true,
+    "live_database_touched": false
+  },
+  "provider_admin_panel": {
+    "identity": "isolated QA provider administrator; no personal Owner credentials used",
+    "password_login_http": 200,
+    "provider_admin_me_http": 200,
+    "profiles_routes_revisions_audit_usage_fallback_http": 200,
+    "read_only_panel_loaded": true,
+    "profile_or_route_mutation_performed": false
+  },
+  "migration_0028_regression": {
+    "root_cause": "post-migration assertion called has_function_privilege with a non-existent optional geo publisher role; psql raised undefined_role after DDL committed",
+    "corrected_check": "the optional role is queried in pg_roles and checked only when present",
+    "isolated_postgres_semantics": {
+      "role_absent": "pass",
+      "role_present_without_execute": "pass",
+      "role_present_with_execute": "rejected",
+      "execute_revoked": "pass"
+    },
+    "repeated_upgrade": "ALREADY_APPLIED; checksum and postconditions verified; no DDL"
+  },
+  "privacy": {
+    "raw_prompt_in_report": false,
+    "credentials_or_tokens_in_report": false,
+    "real_catalogue_publication": false,
+    "test_fixture_catalogue_overrides_scoped_to_disposable_run": true
+  },
+  "screenshots": [
+    "traveler-390.png",
+    "traveler-1440.png"
+  ]
+}
