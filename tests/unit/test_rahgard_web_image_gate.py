@@ -18,6 +18,11 @@ def test_web_runtime_image_normalizes_copied_public_file_and_directory_modes() -
     assert "test -r /usr/share/nginx/html/sw.js" in dockerfile
 
 
+def test_api_image_code_is_readable_by_the_scoped_one_shot_operator_identity() -> None:
+    dockerfile = (ROOT / "deploy/staging/Dockerfile.api").read_text(encoding="utf-8")
+    assert "chmod -R a+rX /app" in dockerfile
+
+
 def test_web_pwa_gate_checks_unprivileged_nginx_read_and_all_essential_responses() -> None:
     gate = (ROOT / "scripts/ops/test_rahgard_web_image_pwa.sh").read_text(encoding="utf-8")
 
