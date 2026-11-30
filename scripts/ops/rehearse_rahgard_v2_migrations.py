@@ -231,6 +231,7 @@ def assert_catalog_preserved(before: dict[str, list[str]], after: dict[str, list
     allowed_constraints = {
         "partner.review_events|review_events_decision_check|c",
         "partner.platform_grants|platform_grants_capability_check|c",
+        "identity.server_operator_events|server_operator_events_action_check|c",
     }
     before_constraints = {"|".join(row.split("|")[:3]): row for row in before["constraints"]}
     after_constraints = {"|".join(row.split("|")[:3]): row for row in after["constraints"]}

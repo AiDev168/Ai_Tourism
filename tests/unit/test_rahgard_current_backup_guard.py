@@ -395,7 +395,10 @@ def test_t01_deploy_uses_the_existing_v2_environment_and_checks_active_identity(
 def test_catalog_comparison_allows_only_additive_constraints_indexes_and_foreign_keys():
     before = {
         "indexes": ["travel.trips|trips_pk"],
-        "constraints": ["travel.trips|trips_pk|p|old"],
+        "constraints": [
+            "travel.trips|trips_pk|p|old",
+            "identity.server_operator_events|server_operator_events_action_check|c|old",
+        ],
         "foreign_keys": ["travel.trips|trip_user_fk|old"],
         "policies": ["travel.trips|owner_policy|old"],
         "extensions": ["postgis|3.6|public"],
@@ -406,7 +409,11 @@ def test_catalog_comparison_allows_only_additive_constraints_indexes_and_foreign
     after = {
         **before,
         "indexes": [*before["indexes"], "identity.platform_admin_mfa|mfa_pk"],
-        "constraints": [*before["constraints"], "identity.platform_admin_mfa|mfa_pk|p|new"],
+        "constraints": [
+            "travel.trips|trips_pk|p|old",
+            "identity.server_operator_events|server_operator_events_action_check|c|expanded-for-provider-grant",
+            "identity.platform_admin_mfa|mfa_pk|p|new",
+        ],
         "foreign_keys": [*before["foreign_keys"], "identity.platform_admin_mfa|user_fk|new"],
         "policies": [*before["policies"], "identity.platform_admin_mfa|owner_policy|new"],
         "application_grants": [*before["application_grants"], "identity.platform_admin_mfa|INSERT|NO"],
