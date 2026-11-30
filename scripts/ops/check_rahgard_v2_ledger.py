@@ -10,7 +10,7 @@ from pathlib import Path
 BASE_NUMBERS = (*range(14), *range(16, 22))
 TARGET_NUMBERS = (22, 23)
 CURRENT_BASE_NUMBERS = (*range(14), *range(16, 24))
-CURRENT_TARGET_NUMBERS = (24, 25, 26, 27, 28)
+CURRENT_TARGET_NUMBERS = (24, 25, 26, 27, 28, 29)
 REPO = Path(__file__).resolve().parents[2]
 
 
@@ -88,6 +88,49 @@ def check_current_snapshot(manifest: dict, sha: str) -> dict:
         pending.append({"id": migration_id, "sha256": hashlib.sha256(source).hexdigest()})
     return {"source_sha": sha, "verified_base_entries": len(ledger),
             "historical_crlf_entries": historical_crlf, "pending": pending}
+
+
+def check_current_0028_snapshot(manifest: dict, sha: str) -> dict:
+    """Validate a fresh sanitized production snapshot already at 0028."""
+    vps = manifest["vps"]
+    database = vps["database"]
+    if not (
+        database["name"] == "rahgard_pilot_vps_staging"
+        and database["volume"] == "rahgard_staging_pgdata"
+        and database["marker_matches_protected_host_state"] is True
+        and database["postgresql"].split(".")[0] == "17"
+        and re.fullmatch(r"rahgard-api:[0-9a-f]{40}", vps["api_image"])
+        and re.fullmatch(r"rahgard-web:[0-9a-f]{40}", vps["web_image"])
+        and vps["api_image"].removeprefix("rahgard-api:")
+            == vps["web_image"].removeprefix("rahgard-web:")
+    ):
+        raise ValueError("Current 0028 snapshot identity or runtime image pair is inconsistent")
+    required_counts = {"users", "sessions", "trips", "conversations", "itineraries", "organizations",
+                       "published_destinations"}
+    counts = database["aggregate_counts"]
+    if set(counts) != required_counts or any(type(value) is not int or value < 0 for value in counts.values()):
+        raise ValueError("Current VPS aggregate snapshot is incomplete or invalid")
+
+    migrations = current_migration_blobs(sha)
+    expected_numbers = (*CURRENT_BASE_NUMBERS, 24, 25, 26, 27, 28)
+    ledger = database["migration_ledger"]
+    if [row["migration_id"] for row in ledger] != [migrations[n][0] for n in expected_numbers]:
+        raise ValueError("Current VPS ledger is not the exact known 0028 baseline")
+    historical_crlf = []
+    for number, row in zip(expected_numbers, ledger, strict=True):
+        migration_id, source = migrations[number]
+        lf = source.replace(b"\r\n", b"\n")
+        if b"\r" in lf:
+            raise ValueError(f"Unsupported SQL line endings for {migration_id}")
+        if row["sha256"] == hashlib.sha256(source).hexdigest():
+            continue
+        if row["sha256"] != hashlib.sha256(lf.replace(b"\n", b"\r\n")).hexdigest():
+            raise ValueError(f"Current ledger checksum differs for {migration_id}")
+        historical_crlf.append(migration_id)
+    migration_id, source = migrations[29]
+    return {"source_sha": sha, "verified_base_entries": len(ledger),
+            "historical_crlf_entries": historical_crlf,
+            "pending": [{"id": migration_id, "sha256": hashlib.sha256(source).hexdigest()}]}
 
 
 def check(manifest: dict, sha: str) -> dict:

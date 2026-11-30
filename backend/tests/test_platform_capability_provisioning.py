@@ -37,9 +37,10 @@ class Cursor:
                 "m26": __import__("hashlib").sha256(provisioning.MIGRATION_026.read_bytes()).hexdigest(),
                 "m27": __import__("hashlib").sha256(provisioning.MIGRATION_027.read_bytes()).hexdigest(),
                 "m28": __import__("hashlib").sha256(provisioning.MIGRATION_028.read_bytes()).hexdigest(),
+                "m29": __import__("hashlib").sha256(provisioning.MIGRATION_029.read_bytes()).hexdigest(),
                 "has_legacy_admin_migrations": False,
-                "migration_count": 27,
-                "latest_migration": "0028_server_ai_provider_actor_context",
+                "migration_count": 28,
+                "latest_migration": "0029_server_operator_owner_bootstrap",
             }
             self.row.update(self.state_overrides)
         elif "capability='admin_overview_read'" in sql and "user_id=%s" in sql:
@@ -170,11 +171,17 @@ def test_platform_admin_can_receive_separate_provider_scope(monkeypatch):
     assert result.startswith("DRY_RUN action=grant capability=ai_provider_admin")
 
 
-def test_exact_0028_ledger_and_checksum_are_required(monkeypatch):
+def test_exact_0028_0029_ledger_and_checksums_are_required(monkeypatch):
     cursor = Cursor()
     connection = Connection(cursor)
     monkeypatch.setattr(provisioning.psycopg, "connect", lambda *a, **k: connection)
     cursor.state_overrides["m28"] = "0" * 64
+    with pytest.raises(provisioning.ProvisioningError, match="migration_checksum_mismatch"):
+        provisioning._verify(connection, MARKER)
+
+    cursor = Cursor()
+    connection = Connection(cursor)
+    cursor.state_overrides["m29"] = "0" * 64
     with pytest.raises(provisioning.ProvisioningError, match="migration_checksum_mismatch"):
         provisioning._verify(connection, MARKER)
 
@@ -192,7 +199,7 @@ def test_noncurrent_migration_ledger_is_rejected(monkeypatch):
     cursor = Cursor()
     connection = Connection(cursor)
     monkeypatch.setattr(provisioning.psycopg, "connect", lambda *a, **k: connection)
-    cursor.state_overrides["migration_count"] = 26
-    cursor.state_overrides["latest_migration"] = "0027_server_ai_provider_admin"
+    cursor.state_overrides["migration_count"] = 27
+    cursor.state_overrides["latest_migration"] = "0028_server_ai_provider_actor_context"
     with pytest.raises(provisioning.ProvisioningError, match="migration_ledger_mismatch"):
         provisioning._verify(connection, MARKER)

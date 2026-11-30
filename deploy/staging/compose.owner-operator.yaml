@@ -1,0 +1,27 @@
+name: ${RAHGARD_COMPOSE_PROJECT:-rahgard-staging}
+
+# One-shot operator container. It is not part of the running application and
+# exposes no port. The host wrapper permits it only for the zoneroot SSH user.
+services:
+  owner-operator:
+    image: rahgard-api:${RAHGARD_RELEASE_SHA:?Set tested RAHGARD_RELEASE_SHA}
+    profiles: [owner-operator]
+    entrypoint: ["python", "/app/backend/scripts/server_owner_operator.py"]
+    user: "10001:10001"
+    environment:
+      DATABASE_HOST: db
+      DATABASE_PORT: "5432"
+      DATABASE_NAME: rahgard_pilot_vps_staging
+      DATABASE_USER: ai_tourism_owner
+      DATABASE_PASSWORD_FILE: /run/secrets/pg_owner_password
+      RAHGARD_PILOT_DATABASE_MARKER: ${RAHGARD_PILOT_DATABASE_MARKER:?Set by the protected host wrapper}
+      RAHGARD_SERVER_OPERATOR_PRINCIPAL: ${RAHGARD_SERVER_OPERATOR_PRINCIPAL:?Set by the protected host wrapper}
+    secrets: [pg_owner_password]
+    networks: [staging_private]
+    depends_on:
+      db: {condition: service_healthy}
+    read_only: true
+    tmpfs: ["/tmp:rw,noexec,nosuid,size=8m"]
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    restart: "no"

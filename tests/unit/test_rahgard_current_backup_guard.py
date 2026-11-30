@@ -15,7 +15,10 @@ from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts/ops"))
 
-from check_rahgard_v2_ledger import CURRENT_TARGET_NUMBERS, check_current_snapshot  # noqa: E402
+from check_rahgard_v2_ledger import (  # noqa: E402
+    CURRENT_TARGET_NUMBERS, check_current_0028_snapshot, check_current_snapshot,
+    current_migration_blobs,
+)
 from capture_rahgard_0023_backup import MAX_ENCRYPTED_BYTES, REMOTE, _private_paths  # noqa: E402
 from rehearse_rahgard_v2_migrations import (  # noqa: E402
     assert_catalog_preserved,
@@ -44,8 +47,9 @@ def test_current_0023_snapshot_matches_exact_historical_ledger_and_pending_sql()
         "0026_platform_reviewer_mfa",
         "0027_server_ai_provider_admin",
         "0028_server_ai_provider_actor_context",
+        "0029_server_operator_owner_bootstrap",
     ]
-    assert CURRENT_TARGET_NUMBERS == (24, 25, 26, 27, 28)
+    assert CURRENT_TARGET_NUMBERS == (24, 25, 26, 27, 28, 29)
     assert all(len(item["sha256"]) == 64 for item in report["pending"])
 
 
@@ -73,6 +77,36 @@ def test_missing_or_changed_ledger_row_fails_closed():
     manifest["vps"]["database"]["migration_ledger"].pop()
     with pytest.raises(ValueError, match="exact known 0023 baseline"):
         check_current_snapshot(manifest, _source_sha())
+
+
+def _manifest_at_0028() -> dict:
+    manifest = _manifest()
+    blobs = current_migration_blobs(_source_sha())
+    rows = manifest["vps"]["database"]["migration_ledger"]
+    for number in (24, 25, 26, 27, 28):
+        migration_id, source = blobs[number]
+        rows.append({"migration_id": migration_id, "sha256": hashlib.sha256(source).hexdigest()})
+    manifest["vps"]["api_image"] = "rahgard-api:" + "1" * 40
+    manifest["vps"]["web_image"] = "rahgard-web:" + "1" * 40
+    return manifest
+
+
+def test_fresh_0028_snapshot_rehearses_only_0029():
+    report = check_current_0028_snapshot(_manifest_at_0028(), _source_sha())
+    assert report["verified_base_entries"] == 27
+    assert [row["id"] for row in report["pending"]] == ["0029_server_operator_owner_bootstrap"]
+    assert len(report["pending"][0]["sha256"]) == 64
+
+
+def test_0028_snapshot_rejects_mixed_images_and_ledger_drift():
+    manifest = _manifest_at_0028()
+    manifest["vps"]["web_image"] = "rahgard-web:" + "2" * 40
+    with pytest.raises(ValueError, match="runtime image pair"):
+        check_current_0028_snapshot(manifest, _source_sha())
+    manifest = _manifest_at_0028()
+    manifest["vps"]["database"]["migration_ledger"][-1]["sha256"] = "0" * 64
+    with pytest.raises(ValueError, match="checksum differs"):
+        check_current_0028_snapshot(manifest, _source_sha())
     manifest = _manifest()
     manifest["vps"]["database"]["migration_ledger"][-1]["sha256"] = "0" * 64
     with pytest.raises(ValueError, match="checksum differs"):
@@ -197,6 +231,21 @@ def test_0028_actor_context_migration_guard_binds_0027_and_current_checksum():
     with pytest.raises(ValueError, match="Missing guarded migration input"):
         render_guard_inputs(source, {key: value for key, value in values.items()
                                      if key != "RAHGARD_PILOT_MIGRATION_0027_SHA256"})
+
+
+def test_0029_owner_bootstrap_migration_guard_binds_exact_0028_and_current_checksum():
+    source = (ROOT / "engineering/pilot/sql/029_server_operator_owner_bootstrap.sql").read_bytes()
+    values = {
+        "RAHGARD_PILOT_DATABASE_MARKER": "a" * 32,
+        "RAHGARD_PILOT_MIGRATION_0028_SHA256": "b" * 64,
+        "RAHGARD_PILOT_MIGRATION_0029_SHA256": "c" * 64,
+    }
+    rendered = render_guard_inputs(source, values)
+    assert b"\\getenv " not in rendered
+    assert b"RAHGARD_PILOT_MIGRATION_0029_SHA256" not in rendered
+    with pytest.raises(ValueError, match="Missing guarded migration input"):
+        render_guard_inputs(source, {key: value for key, value in values.items()
+                                     if key != "RAHGARD_PILOT_MIGRATION_0028_SHA256"})
 
 
 def test_live_024_028_executor_is_fail_closed_and_never_reinitializes_database():

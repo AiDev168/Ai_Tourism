@@ -14,6 +14,12 @@ WORKDIR /app
 COPY --from=build /app/.venv /app/.venv
 COPY backend/app /app/backend/app
 COPY backend/scripts /app/backend/scripts
+COPY engineering/pilot/sql/024_partner_review_audit_actions.sql /app/engineering/pilot/sql/024_partner_review_audit_actions.sql
+COPY engineering/pilot/sql/025_owner_control_center.sql /app/engineering/pilot/sql/025_owner_control_center.sql
+COPY engineering/pilot/sql/026_platform_reviewer_mfa.sql /app/engineering/pilot/sql/026_platform_reviewer_mfa.sql
+COPY engineering/pilot/sql/027_server_ai_provider_admin.sql /app/engineering/pilot/sql/027_server_ai_provider_admin.sql
+COPY engineering/pilot/sql/028_server_ai_provider_actor_context.sql /app/engineering/pilot/sql/028_server_ai_provider_actor_context.sql
+COPY engineering/pilot/sql/029_server_operator_owner_bootstrap.sql /app/engineering/pilot/sql/029_server_operator_owner_bootstrap.sql
 COPY scripts/rahgard_archive_preflight.py /app/backend/scripts/rahgard_archive_preflight.py
 COPY deploy/staging/api-entrypoint.sh /usr/local/bin/rahgard-entrypoint
 RUN chmod 0555 /usr/local/bin/rahgard-entrypoint && chown -R rahgard:rahgard /app

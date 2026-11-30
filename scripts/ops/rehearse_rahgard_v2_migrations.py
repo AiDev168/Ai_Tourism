@@ -16,7 +16,8 @@ from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 
 from check_rahgard_v2_ledger import (
     BASE_NUMBERS, CURRENT_BASE_NUMBERS, CURRENT_TARGET_NUMBERS,
-    check, check_current_snapshot, current_migration_blobs, migration_blobs,
+    check, check_current_0028_snapshot, check_current_snapshot,
+    current_migration_blobs, migration_blobs,
 )
 
 PG_IMAGE = "sha256:a30c041297b2306a8bb79cc6ed737f16bfca3078a3024324bb8115b302e83535"
@@ -353,10 +354,16 @@ def rehearse(args: argparse.Namespace) -> dict:
     migration_rows = manifest["vps"]["database"]["migration_ledger"]
     base = [f'{row["migration_id"]}|{row["sha256"]}' for row in migration_rows]
     current_0023 = migration_rows[-1]["migration_id"] == "0023_partner_trip_responses"
+    current_0028 = migration_rows[-1]["migration_id"] == "0028_server_ai_provider_actor_context"
     if current_0023:
         expected = check_current_snapshot(manifest, args.source_sha)
         base_numbers = CURRENT_BASE_NUMBERS
         target_numbers = CURRENT_TARGET_NUMBERS
+        blobs = current_migration_blobs(args.source_sha)
+    elif current_0028:
+        expected = check_current_0028_snapshot(manifest, args.source_sha)
+        base_numbers = (*CURRENT_BASE_NUMBERS, 24, 25, 26, 27, 28)
+        target_numbers = (29,)
         blobs = current_migration_blobs(args.source_sha)
     else:
         expected = check(manifest, args.source_sha)
@@ -438,6 +445,7 @@ def rehearse(args: argparse.Namespace) -> dict:
             "RAHGARD_PILOT_MIGRATION_0026_SHA256": recorded_hashes["0026_platform_reviewer_mfa"],
             "RAHGARD_PILOT_MIGRATION_0027_SHA256": recorded_hashes["0027_server_ai_provider_admin"],
             "RAHGARD_PILOT_MIGRATION_0028_SHA256": recorded_hashes["0028_server_ai_provider_actor_context"],
+            "RAHGARD_PILOT_MIGRATION_0029_SHA256": recorded_hashes["0029_server_operator_owner_bootstrap"],
         }
         elapsed = {}
         for position, number in enumerate(target_numbers):
@@ -499,6 +507,12 @@ def rehearse(args: argparse.Namespace) -> dict:
                     GRANT SELECT,INSERT ON system.schema_migrations TO rahgard_pilot_ddl_owner;
                     GRANT SELECT ON public.rahgard_private_pilot_marker TO rahgard_pilot_ddl_owner;
                 """)
+            if number == 29:
+                # Migration 0029 is deliberately a superuser-only host-operator
+                # bootstrap bridge. Exercise it with the restored DB owner and
+                # validate its exact principal constraints after commit.
+                require(sql(container, "SELECT (SELECT rolsuper FROM pg_roles WHERE rolname=current_user)" ) == "t",
+                        "0029 rehearsal must run as the restored database owner")
             try:
                 migration_input = source_for_psql
                 if number in (27, 28):
@@ -613,6 +627,30 @@ def rehearse(args: argparse.Namespace) -> dict:
                   AND (SELECT bool_and(NOT rolsuper AND NOT rolbypassrls AND NOT rolcanlogin)
                        FROM pg_roles WHERE rolname='rahgard_pilot_ddl_owner')
             """) == "t", "0027 provider RLS, least-privilege, or empty bootstrap-state assertions failed")
+        if current_0028:
+            require(sql(container, """
+                SELECT (SELECT count(*)=28 FROM system.schema_migrations)
+                  AND (SELECT max(migration_id)='0029_server_operator_owner_bootstrap' FROM system.schema_migrations)
+                  AND (SELECT count(*)=0 FROM identity.server_operator_events)
+                  AND (SELECT NOT attnotnull FROM pg_attribute
+                       WHERE attrelid='partner.platform_grants'::regclass AND attname='granted_by' AND NOT attisdropped)
+                  AND (SELECT NOT attnotnull FROM pg_attribute
+                       WHERE attrelid='identity.catalogue_review_grants'::regclass AND attname='granted_by' AND NOT attisdropped)
+                  AND (SELECT NOT attnotnull FROM pg_attribute
+                       WHERE attrelid='partner.platform_grant_events'::regclass AND attname='actor_user_id' AND NOT attisdropped)
+                  AND (SELECT count(*)=3 FROM pg_constraint WHERE conrelid IN (
+                       'partner.platform_grants'::regclass,
+                       'identity.catalogue_review_grants'::regclass,
+                       'partner.platform_grant_events'::regclass)
+                       AND conname IN ('platform_grants_grant_actor_check',
+                                       'catalogue_review_grants_grant_actor_check',
+                                       'platform_grant_events_actor_check'))
+                  AND NOT has_table_privilege('ai_tourism_app','identity.server_operator_events','SELECT')
+                  AND NOT has_table_privilege('ai_tourism_app','identity.server_operator_events','INSERT')
+                  AND NOT has_sequence_privilege('ai_tourism_app','identity.server_operator_events_event_id_seq','USAGE')
+                  AND (SELECT count(*)=1 AND bool_and(tgenabled='O') FROM pg_trigger
+                       WHERE tgrelid='identity.server_operator_events'::regclass AND NOT tgisinternal)
+            """) == "t", "0029 server-operator audit/actor constraints or least-privilege assertions failed")
         api_checks = {}
         for image in args.runtime_image:
             api_checks[image] = check_api(container, image, label, before["knowledge.production_destinations"])
