@@ -88,6 +88,7 @@ def _manifest_at_0028() -> dict:
         rows.append({"migration_id": migration_id, "sha256": hashlib.sha256(source).hexdigest()})
     manifest["vps"]["api_image"] = "rahgard-api:" + "1" * 40
     manifest["vps"]["web_image"] = "rahgard-web:" + "1" * 40
+    manifest["vps"]["release_commit"] = "1" * 40
     return manifest
 
 

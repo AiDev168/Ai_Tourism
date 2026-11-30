@@ -670,7 +670,8 @@ def rehearse(args: argparse.Namespace) -> dict:
             "existing_account_and_credential_contents_preserved": True,
             "catalog_security_comparison": catalog_changes,
             "rls_and_app_grants": "passed", "isolation": "network none, no published ports, tmpfs data",
-            "rehearsal_scope": "actual-0023-ledger" if current_0023 else "historical-0021-ledger",
+            "rehearsal_scope": "actual-0023-ledger" if current_0023 else
+                "actual-0028-ledger" if current_0028 else "historical-0021-ledger",
             "runtime_image_checks": api_checks,
             "isolated_apex_auth": apex_auth,
             "migration_and_checks_seconds": round(time.monotonic() - started, 3),

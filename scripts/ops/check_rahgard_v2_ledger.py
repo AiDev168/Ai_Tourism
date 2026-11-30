@@ -99,8 +99,11 @@ def check_current_0028_snapshot(manifest: dict, sha: str) -> dict:
         and database["volume"] == "rahgard_staging_pgdata"
         and database["marker_matches_protected_host_state"] is True
         and database["postgresql"].split(".")[0] == "17"
+        and re.fullmatch(r"[0-9a-f]{40}", vps["release_commit"])
         and re.fullmatch(r"rahgard-api:[0-9a-f]{40}", vps["api_image"])
         and re.fullmatch(r"rahgard-web:[0-9a-f]{40}", vps["web_image"])
+        and vps["api_image"].removeprefix("rahgard-api:") == vps["release_commit"]
+        and vps["web_image"].removeprefix("rahgard-web:") == vps["release_commit"]
         and vps["api_image"].removeprefix("rahgard-api:")
             == vps["web_image"].removeprefix("rahgard-web:")
     ):

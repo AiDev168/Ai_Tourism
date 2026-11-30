@@ -1,4 +1,4 @@
-"""Capture the exact verified PG17/0023 database as an encrypted off-host rehearsal input.
+"""Capture a verified live PG17 database snapshot as an encrypted off-host rehearsal input.
 
 The target is hard-bound to the existing SSH alias, database, protected marker
 file, PostgreSQL volume, legacy release marker and observed API/Web image tags.
@@ -23,7 +23,7 @@ import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
-from check_rahgard_v2_ledger import check_current_snapshot
+from check_rahgard_v2_ledger import check_current_0028_snapshot, check_current_snapshot
 
 ROOT = Path(__file__).resolve().parents[2]
 SNAPSHOT = ROOT / "docs/operations/evidence/issue27/R3-live-snapshot-2026-11-25.json"
@@ -44,7 +44,7 @@ def require(value, phase):
     if not value:
         raise SystemExit('PHASE=' + phase)
 release = (root / 'current/RELEASE_COMMIT').read_text().strip()
-require(release == expected['legacy_release_marker'] and re.fullmatch(r'[0-9a-f]{40}', release), 'RELEASE_MARKER')
+require(release == expected['release_commit'] and re.fullmatch(r'[0-9a-f]{40}', release), 'RELEASE_MARKER')
 require(output(['docker','inspect','-f','{{.Config.Image}}|{{.State.Health.Status}}','rahgard-staging-api-1'],'API_IMAGE') == expected['api_image'] + '|healthy', 'API_IMAGE')
 require(output(['docker','inspect','-f','{{.Config.Image}}|{{.State.Health.Status}}','rahgard-staging-web-1'],'WEB_IMAGE') == expected['web_image'] + '|healthy', 'WEB_IMAGE')
 require(output(['docker','inspect','-f','{{.Config.Image}}|{{.State.Health.Status}}',db_container],'DB_IMAGE') == 'rahgard-postgres:17-postgis36-vector087|healthy', 'DB_IMAGE')
@@ -124,7 +124,17 @@ def _save_private(path: Path, payload: bytes) -> None:
 
 
 def capture(manifest: dict, source_sha: str, backup_dir: Path, key_dir: Path) -> dict:
-    check_current_snapshot(manifest, source_sha)
+    ledger = manifest["vps"]["database"]["migration_ledger"]
+    if ledger[-1]["migration_id"] == "0023_partner_trip_responses":
+        check_current_snapshot(manifest, source_sha)
+        baseline = "0023"
+        release_commit = manifest["vps"]["legacy_release_marker"]
+    elif ledger[-1]["migration_id"] == "0028_server_ai_provider_actor_context":
+        check_current_0028_snapshot(manifest, source_sha)
+        baseline = "0028"
+        release_commit = manifest["vps"]["release_commit"]
+    else:
+        raise ValueError("Backup snapshot must be the exact 0023 or 0028 ledger")
     backup_dir, key_dir = _private_paths(backup_dir, key_dir)
     free = shutil.disk_usage(backup_dir).free
     if free < MIN_FREE_BYTES:
@@ -133,7 +143,7 @@ def capture(manifest: dict, source_sha: str, backup_dir: Path, key_dir: Path) ->
     ledger_text = "\n".join(f"{row['migration_id']}|{row['sha256']}" for row in db["migration_ledger"])
     counts_text = "\n".join(f"{key}|{db['aggregate_counts'][key]}" for key in sorted(db["aggregate_counts"]))
     expected = {
-        "legacy_release_marker": manifest["vps"]["legacy_release_marker"],
+        "release_commit": release_commit,
         "api_image": manifest["vps"]["api_image"], "web_image": manifest["vps"]["web_image"],
         "ledger_sha256": hashlib.sha256(ledger_text.encode()).hexdigest(),
         "aggregate_counts_text": counts_text, "max_database_bytes": MAX_ENCRYPTED_BYTES,
@@ -175,7 +185,7 @@ def capture(manifest: dict, source_sha: str, backup_dir: Path, key_dir: Path) ->
         if process.stderr:
             process.stderr.close()
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-    name = f"rahgard-pg17-0023-{stamp}-{secrets.token_hex(4)}.dump.enc"
+    name = f"rahgard-pg17-{baseline}-{stamp}-{secrets.token_hex(4)}.dump.enc"
     digest = hashlib.sha256(encrypted).hexdigest()
     signature = hmac.digest(hmac_key, encrypted, "sha256").hex()
     created: list[Path] = []
