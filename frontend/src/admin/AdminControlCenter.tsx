@@ -16,7 +16,7 @@ type CapabilityReply = {
 };
 type Overview = {
   release?: { commit?: string };
-  system?: { api?: string; database: string; postgres_major: number; migration_count: number; latest_migration: string | null; backup_evidence: string };
+  system?: { api?: string; database: string; postgres_major: number; migration_count: number | null; latest_migration: string | null; backup_evidence: string };
   users?: { account_count: number };
   access?: { grant_counts: Array<{ domain: string; capability: string; active_count: number }> };
   companies?: { organization_count: number; awaiting_application: number; awaiting_verification: number; share_eligible_count?: number };
@@ -74,7 +74,7 @@ export function AdminControlCenter({ locale, csrfToken, onSessionExpired }: { lo
     ['system', t.system, !!capabilities?.sections.system],
     ['providers', t.provider, !!capabilities?.sections.ai_providers],
   ];
-  const metric = (label: string, value: string | number | undefined) => <article className="admin-metric" key={label}><span>{label}</span><strong>{value ?? '—'}</strong></article>;
+  const metric = (label: string, value: string | number | null | undefined) => <article className="admin-metric" key={label}><span>{label}</span><strong>{value ?? '—'}</strong></article>;
 
   if (state === 'loading') return <main className="admin-control" dir={locale === 'en-US' ? 'ltr' : 'rtl'}><p role="status">{t.loading}</p></main>;
   if (state === 'expired') return <main className="admin-control" dir={locale === 'en-US' ? 'ltr' : 'rtl'}><h1>{t.title}</h1><p role="alert">{t.expired}</p><button type="button" className="secondary" onClick={() => onSessionExpired?.()}>{t.reauthenticate}</button></main>;
@@ -108,7 +108,7 @@ export function AdminControlCenter({ locale, csrfToken, onSessionExpired }: { lo
     {section === 'destinations' && capabilities.sections.destinations && <section className="admin-control-section"><h2>{t.destinations}</h2><p>{t.destinationsCount}: {overview.destinations?.published_count ?? '—'}</p><CatalogueReviewPanel locale={locale} csrfToken={csrfToken} readOnly={capabilities.privileged_writes_available !== true} /></section>}
     {section === 'users' && capabilities.sections.users && <section className="admin-control-section"><h2>{t.users}</h2><p>{t.publicOnly}</p><div className="admin-metrics">{metric(t.accounts, overview.users?.account_count)}</div><h3>{t.grants}</h3><ul className="admin-grant-counts">{(overview.access?.grant_counts ?? []).map(grant => <li key={`${grant.domain}:${grant.capability}`}><span>{grant.domain} · {grant.capability.replaceAll('_', ' ')}</span><strong>{grant.active_count}</strong></li>)}</ul><p>{t.noCapability}</p></section>}
     {section === 'system' && capabilities.sections.system && <section className="admin-control-section"><h2>{t.system}</h2><div className="admin-metrics">
-      {metric(t.api, overview.system?.api)}{metric(t.database, overview.system?.database)}{metric(t.pg, overview.system?.postgres_major)}{metric(t.migrations, overview.system?.migration_count)}{metric(t.latest, overview.system?.latest_migration ?? undefined)}{metric(t.backup, t.unavailable)}{metric(t.release, overview.release?.commit)}
+      {metric(t.api, overview.system?.api)}{metric(t.database, overview.system?.database)}{metric(t.pg, overview.system?.postgres_major)}{metric(t.migrations, overview.system?.migration_count ?? t.unavailable)}{metric(t.latest, overview.system?.latest_migration ?? t.unavailable)}{metric(t.backup, t.unavailable)}{metric(t.release, overview.release?.commit)}
     </div><p>{t.aiLocal}</p></section>}
     {section === 'providers' && capabilities.sections.ai_providers && (capabilities.ai_admin.available
       ? <AiProviderAdminPanel locale={locale} csrfToken={csrfToken} />

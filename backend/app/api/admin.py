@@ -156,9 +156,7 @@ def admin_overview(
 
             if capabilities["admin_overview"]:
                 db = cur.execute(
-                    """SELECT current_setting('server_version_num')::integer AS server_version_num,
-                              (SELECT count(*) FROM system.schema_migrations) AS migration_count,
-                              (SELECT max(migration_id) FROM system.schema_migrations) AS latest_migration"""
+                    """SELECT current_setting('server_version_num')::integer AS server_version_num"""
                 ).fetchone()
                 users = cur.execute("SELECT count(*) AS count FROM identity.users").fetchone()
                 companies = cur.execute(
@@ -177,8 +175,11 @@ def admin_overview(
                     "api": "responding",
                     "database": "connected",
                     "postgres_major": int(db["server_version_num"]) // 10000,
-                    "migration_count": int(db["migration_count"]),
-                    "latest_migration": db["latest_migration"],
+                    # The migration ledger belongs to the protected system
+                    # schema. Do not grant the application role access just to
+                    # populate an informational dashboard metric.
+                    "migration_count": None,
+                    "latest_migration": None,
                     "backup_evidence": "not_available_from_application",
                 }
                 result["users"] = {"account_count": int(users["count"])}

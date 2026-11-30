@@ -28,8 +28,7 @@ class Cursor:
         elif "identity.has_ai_provider_admin_capability" in sql:
             self.row = {"ai_provider_admin": False}
         elif "current_setting('server_version_num')" in sql:
-            self.row = {"api": "responding", "server_version_num": 170004, "migration_count": 27,
-                        "latest_migration": "0026_platform_reviewer_mfa"}
+            self.row = {"server_version_num": 170004}
         elif "FROM identity.users" in sql:
             self.row = {"count": 14}
         elif "FROM partner.organizations" in sql and "share_eligible_organizations" not in sql:
@@ -158,11 +157,13 @@ def test_owner_overview_is_aggregate_only_and_reports_unknown_backup_evidence(mo
         assert body["system"]["database"] == "connected"
         assert body["system"]["api"] == "responding"
         assert body["system"]["postgres_major"] == 17
-        assert body["system"]["latest_migration"] == "0026_platform_reviewer_mfa"
+        assert body["system"]["migration_count"] is None
+        assert body["system"]["latest_migration"] is None
         assert body["system"]["backup_evidence"] == "not_available_from_application"
         assert body["companies"]["share_eligible_count"] == 0
         assert "email" not in str(body).lower()
         assert "password" not in str(body).lower()
+        assert all("system.schema_migrations" not in query for query in cursor.queries)
     finally:
         app.dependency_overrides.clear()
 
