@@ -137,7 +137,7 @@ for row in rows:
 PY
 
 ledger=$(docker exec "$db_id" psql -XqAt -v ON_ERROR_STOP=1 -U "$db_owner" -d "$database" -c \
-  "SELECT count(*)||'|'||(SELECT max(migration_id) FROM system.schema_migrations)||'|'||(SELECT rtrim(sha256) FROM system.schema_migrations WHERE migration_id='0028_server_ai_provider_actor_context')||'|'||(SELECT count(*) FROM system.schema_migrations WHERE migration_id='0029_server_operator_owner_bootstrap')")
+  "SELECT (SELECT count(*) FROM system.schema_migrations)||'|'||(SELECT max(migration_id) FROM system.schema_migrations)||'|'||(SELECT rtrim(sha256) FROM system.schema_migrations WHERE migration_id='0028_server_ai_provider_actor_context')||'|'||(SELECT count(*) FROM system.schema_migrations WHERE migration_id='0029_server_operator_owner_bootstrap')")
 [[ "$ledger" == "27|0028_server_ai_provider_actor_context|$hash_28|0" ]] || {
   echo 'Live migration ledger is not the exact expected 0028 prefix; no DDL applied.' >&2; exit 2;
 }
