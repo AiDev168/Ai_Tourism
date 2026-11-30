@@ -34,7 +34,8 @@ from app.modules.trip.repository import (
     TravelerConflict, TravelerInvalidState, TravelerNotFound, TravelerRepository,
 )
 from app.modules.trip.schemas import ConversationDetail, MessageResponse, TripResponse, _bounded_json
-from app.modules.provider_admin.runtime import make_admin_chat_gateway, provider_registry
+from app.modules.provider_admin.runtime import make_admin_chat_gateway
+from app.modules.provider_admin.effective_route import effective_chat_mode, effective_chat_status
 
 router = APIRouter(prefix='/api/v1', tags=['traveler'])
 logger = logging.getLogger('ai_tourism.assistant')
@@ -85,7 +86,7 @@ def get_assistant_turn_repository(
 def get_chat_gateway(
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> AiProviderGateway[ChatRequest, ChatReply]:
-    if settings.ai_provider_admin_enabled:
+    if effective_chat_mode(settings) == "managed":
         return make_admin_chat_gateway(settings)
     return make_chat_gateway(settings)
 
@@ -209,30 +210,7 @@ def _chat_route_state(settings: Settings) -> str:
     """Report configured route readiness only; never probes or calls a model."""
     if settings.app_env.lower() not in {'development', 'test', 'local_pilot', 'staging'}:
         return 'disabled'
-    if settings.ai_provider_admin_enabled:
-        if settings.ai_provider_vault_dir is None:
-            return 'disabled'
-        try:
-            registry = provider_registry(settings)
-            active = registry.active_snapshot('chat')
-            if active.revision_id is not None:
-                eligible = registry.validated_snapshot('chat', active.revision_id)
-                return 'configured' if eligible.revision_id == active.revision_id else 'unavailable'
-            fallback = registry.get_fallback('chat')
-            if fallback.get('enabled'):
-                for revision_id in fallback.get('ordered_revision_ids', []):
-                    try:
-                        eligible = registry.validated_snapshot('chat', revision_id)
-                    except Exception:
-                        continue
-                    if eligible.revision_id == revision_id:
-                        return 'configured'
-            return 'disabled'
-        except Exception:
-            return 'unavailable'
-    if settings.internal_chat_enabled and settings.internal_chat_token is not None:
-        return 'configured'
-    return 'disabled'
+    return str(effective_chat_status(settings)['state'])
 
 
 @router.get('/assistant/status')
@@ -246,7 +224,8 @@ async def assistant_status(
     global _model_readiness
     response.headers['Cache-Control'] = 'no-store'
     try:
-        route_state = await run_in_threadpool(_chat_route_state, settings)
+        route_status = await run_in_threadpool(effective_chat_status, settings)
+        route_state = route_status['state']
         budget = await run_in_threadpool(repository.budget_status,
             user_id=principal.user_id,
             per_user_limit=settings.internal_chat_daily_user_limit,
@@ -257,7 +236,7 @@ async def assistant_status(
             budget['user_remaining'] == 0 or budget['global_remaining'] == 0
         ):
             state = 'quota_exhausted'
-        if state == 'configured' and not settings.ai_provider_admin_enabled:
+        if state == 'configured' and route_status['mode'] == 'server':
             now = monotonic()
             if (_model_readiness is None or _model_readiness[0] is not settings
                     or _model_readiness[1] <= now):
@@ -265,7 +244,7 @@ async def assistant_status(
                 _model_readiness = (settings, now + 30, probe)
             if await asyncio.shield(_model_readiness[2]):
                 state = 'connected'
-        return {'state': state, **budget}
+        return {'state': state, 'inference_mode': route_status['mode'], **budget}
     except Exception:
         return _error(503, 'assistant_status_unavailable')
 
@@ -563,7 +542,7 @@ async def assistant_turn(
     gateway: Annotated[AiProviderGateway[ChatRequest, ChatReply], Depends(get_chat_gateway)],
 ):
     response.headers['Cache-Control'] = 'no-store'
-    if (not settings.internal_chat_enabled and not settings.ai_provider_admin_enabled) or settings.app_env.lower() not in {'development', 'test', 'local_pilot', 'staging'}:
+    if effective_chat_mode(settings) == 'disabled' or settings.app_env.lower() not in {'development', 'test', 'local_pilot', 'staging'}:
         logger.warning('assistant.turn.failed phase=configuration error_type=ChatDisabled')
         return _error(503, 'assistant_unavailable')
     confirmed_trip = None

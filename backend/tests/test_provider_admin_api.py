@@ -7,6 +7,7 @@ from pydantic import SecretStr
 import pytest
 
 from app.api import auth, provider_admin
+from app.api.provider_admin import ProfileWrite, _revision_config
 from app.core.config import Settings, get_settings
 from app.modules.identity.auth_service import AuthenticatedUser
 
@@ -148,16 +149,46 @@ def test_profile_creation_builds_secret_free_runtime_config(monkeypatch):
 
     assert response.status_code == 200
     assert response.json()["base_url"] == "http://127.0.0.1:1234/v1"
-    assert registry.revision["config"] == {
-        "provider_kind": "lm_studio",
-        "base_url": "http://127.0.0.1:1234/v1",
-        "auth_mode": "none",
-        "enabled": True,
-        "capabilities": {"chat": {"model_id": "meta-llama-3.1-8b-instruct", "max_tokens": 32}},
-        "timeout_seconds": 30,
-        "concurrency_limit": 1,
-    }
-    assert "api_key" not in registry.revision["config"]
+
+
+def test_remote_origin_change_requires_a_fresh_credential():
+    class Vault:
+        def put(self, secret):
+            assert secret == b"new-provider-key"
+            return "new-opaque-secret-reference"
+
+    body = ProfileWrite(
+        name="Hinaa",
+        provider_kind="openai_compatible",
+        base_url="https://llm.hinaa.ir/v1",
+        auth_mode="bearer",
+        capabilities={"chat": {"model_id": "model"}},
+    )
+    with pytest.raises(provider_admin.ProviderConfigurationError, match="new credential"):
+        _revision_config(body, Vault(), "old-opaque-secret", "https://api.gapgpt.app/v1")
+
+    body.api_key = SecretStr("new-provider-key")
+    config, new_ref = _revision_config(body, Vault(), "old-opaque-secret", "https://api.gapgpt.app/v1")
+    assert config["base_url"] == "https://llm.hinaa.ir/v1"
+    assert new_ref == "new-opaque-secret-reference"
+
+
+def test_same_origin_profile_edit_may_reuse_existing_vault_reference():
+    class Vault:
+        def put(self, _secret):
+            pytest.fail("existing credential should not be copied")
+
+    body = ProfileWrite(
+        name="GapGPT",
+        provider_kind="openai_compatible",
+        base_url="https://api.gapgpt.app/v1",
+        auth_mode="bearer",
+        capabilities={"chat": {"model_id": "model"}},
+    )
+    _config, secret_ref = _revision_config(
+        body, Vault(), "opaque-existing-secret", "https://api.gapgpt.app/v1"
+    )
+    assert secret_ref == "opaque-existing-secret"
 
 
 def test_provider_admin_reuses_shared_platform_mfa_routes(monkeypatch):

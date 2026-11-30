@@ -1,4 +1,4 @@
-"""Run migration 0029 and owner operations against disposable, networkless PG17."""
+"""Run migrations 0029/0030 and Server Owner operations against networkless PG17."""
 from __future__ import annotations
 
 import argparse
@@ -10,6 +10,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 MIGRATION = ROOT / "engineering/pilot/sql/029_server_operator_owner_bootstrap.sql"
+MIGRATION_030 = ROOT / "engineering/pilot/sql/030_server_operator_provider_admin_grant.sql"
 MARKER = secrets.token_hex(24)
 
 
@@ -107,8 +108,9 @@ CREATE TABLE identity.staging_password_credentials(user_id uuid PRIMARY KEY REFE
 CREATE TABLE identity.catalogue_review_grants(user_id uuid NOT NULL REFERENCES identity.users,capability text NOT NULL,granted_by uuid NOT NULL REFERENCES identity.users,reason text NOT NULL,granted_at timestamptz NOT NULL DEFAULT now(),revoked_at timestamptz);
 CREATE TABLE partner.platform_grants(user_id uuid NOT NULL REFERENCES identity.users,capability text NOT NULL,granted_by uuid NOT NULL REFERENCES identity.users,reason text NOT NULL,granted_at timestamptz NOT NULL DEFAULT now(),revoked_at timestamptz);
 CREATE TABLE partner.platform_grant_events(event_id uuid PRIMARY KEY DEFAULT gen_random_uuid(),grant_domain text NOT NULL,target_user_id uuid NOT NULL REFERENCES identity.users,capability text NOT NULL,action text NOT NULL,actor_user_id uuid NOT NULL REFERENCES identity.users,reason text NOT NULL,occurred_at timestamptz NOT NULL DEFAULT now(),CHECK(target_user_id<>actor_user_id));
-CREATE TABLE identity.ai_provider_admin_grants(user_id uuid NOT NULL REFERENCES identity.users,revoked_at timestamptz);
-CREATE TABLE identity.platform_admin_mfa(user_id uuid PRIMARY KEY REFERENCES identity.users);
+CREATE TABLE identity.ai_provider_admin_grants(user_id uuid PRIMARY KEY REFERENCES identity.users,granted_at timestamptz NOT NULL DEFAULT now(),granted_by uuid REFERENCES identity.users,grant_reason text NOT NULL DEFAULT 'fixture provider reason',revoked_at timestamptz,revoked_by uuid REFERENCES identity.users,revoke_reason text,CHECK(revoked_at IS NULL OR revoked_at>=granted_at),CHECK((revoked_at IS NULL)=(revoke_reason IS NULL)),CHECK(revoked_at IS NULL OR length(btrim(revoke_reason)) BETWEEN 10 AND 1000));
+CREATE TABLE identity.ai_provider_admin_grant_events(event_id uuid PRIMARY KEY DEFAULT gen_random_uuid(),actor_user_id uuid NOT NULL REFERENCES identity.users,target_user_id uuid NOT NULL REFERENCES identity.users,action text NOT NULL CHECK(action IN ('granted','revoked')),reason text NOT NULL CHECK(length(btrim(reason)) BETWEEN 10 AND 1000),occurred_at timestamptz NOT NULL DEFAULT now(),CHECK(actor_user_id<>target_user_id));
+CREATE TABLE identity.platform_admin_mfa(user_id uuid PRIMARY KEY REFERENCES identity.users,enabled_at timestamptz);
 """
         psql(name, schema)
         ledger_sql, hashes = _ledger_seed()
@@ -118,6 +120,13 @@ CREATE TABLE identity.platform_admin_mfa(user_id uuid PRIMARY KEY REFERENCES ide
             "RAHGARD_PILOT_DATABASE_MARKER": MARKER,
             "RAHGARD_PILOT_MIGRATION_0028_SHA256": hashes["0028_server_ai_provider_actor_context"],
             "RAHGARD_PILOT_MIGRATION_0029_SHA256": hashes["0029_server_operator_owner_bootstrap"],
+        })
+        hashes["0030_server_operator_provider_admin_grant"] = hashlib.sha256(MIGRATION_030.read_bytes()).hexdigest()
+        psql(name, MIGRATION_030.read_text(encoding="utf-8"), {
+            "RAHGARD_PILOT_DATABASE_MARKER": MARKER,
+            "RAHGARD_PILOT_MIGRATION_0028_SHA256": hashes["0028_server_ai_provider_actor_context"],
+            "RAHGARD_PILOT_MIGRATION_0029_SHA256": hashes["0029_server_operator_owner_bootstrap"],
+            "RAHGARD_PILOT_MIGRATION_0030_SHA256": hashes["0030_server_operator_provider_admin_grant"],
         })
         client = [
             "docker", "run", "--rm", "--network", f"container:{name}",

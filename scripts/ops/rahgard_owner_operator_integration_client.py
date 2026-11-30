@@ -32,6 +32,13 @@ def main() -> None:
             conn.execute("SELECT pg_advisory_xact_lock(59321687584708)")
             owner = operations._require_selected_account(conn, "owner@example.test", lock=True)
             operations.bootstrap_owner(conn, owner)
+        try:
+            operations.grant_provider_admin(conn, owner)
+        except operations.OwnerOperatorBlocked as error:
+            assert str(error) == "selected_owner_mfa_not_enrolled"
+        else:
+            raise AssertionError("provider grant accepted before Owner MFA enrollment")
+        conn.execute("INSERT INTO identity.platform_admin_mfa(user_id,enabled_at) VALUES(%s,now())", (owner_id,))
         assert conn.execute(
             "SELECT count(*) AS n FROM partner.platform_grants WHERE user_id=%s AND revoked_at IS NULL", (owner_id,)
         ).fetchone()["n"] == 4
@@ -43,6 +50,38 @@ def main() -> None:
             "SELECT count(*) AS n FROM partner.platform_grant_events WHERE actor_principal='ssh:zoneroot' AND actor_user_id IS NULL"
         ).fetchone()["n"] == 7
         assert conn.execute("SELECT count(*) AS n FROM identity.server_operator_events WHERE action='owner_bootstrap'").fetchone()["n"] == 1
+        assert operations.grant_provider_admin(conn, owner) is True
+        assert operations.grant_provider_admin(conn, owner) is False
+        assert conn.execute(
+            "SELECT count(*) AS n FROM identity.ai_provider_admin_grants "
+            "WHERE user_id=%s AND revoked_at IS NULL AND granted_by IS NULL AND granted_by_operator='ssh:zoneroot'",
+            (owner_id,),
+        ).fetchone()["n"] == 1
+        assert conn.execute(
+            "SELECT count(*) AS n FROM identity.ai_provider_admin_grant_events "
+            "WHERE target_user_id=%s AND actor_user_id IS NULL AND actor_principal='ssh:zoneroot' "
+            "AND action='granted'",
+            (owner_id,),
+        ).fetchone()["n"] == 1
+        assert conn.execute(
+            "SELECT count(*) AS n FROM identity.server_operator_events "
+            "WHERE target_user_id=%s AND action='provider_admin_grant' AND actor_principal='ssh:zoneroot'",
+            (owner_id,),
+        ).fetchone()["n"] == 1
+        other_id = uuid.uuid4()
+        conn.execute("INSERT INTO identity.users VALUES (%s,'other@example.test','active',false,%s)",
+                     (other_id, f"staging_invite:{other_id}"))
+        other_salt, other_verifier = password_material("another-acceptable-password")
+        conn.execute(
+            "INSERT INTO identity.staging_password_credentials(user_id,login_name,salt,verifier,iterations) VALUES(%s,%s,%s,%s,600000)",
+            (other_id, "other@example.test", other_salt, other_verifier),
+        )
+        try:
+            operations.grant_provider_admin(conn, operations._require_selected_account(conn, "other@example.test"))
+        except operations.OwnerOperatorBlocked as error:
+            assert str(error) == "selected_account_is_not_the_bootstrapped_owner"
+        else:
+            raise AssertionError("operator grant accepted a non-Owner account")
         try:
             conn.execute("UPDATE identity.server_operator_events SET reason='altered' WHERE action='owner_bootstrap'")
         except psycopg.Error:
@@ -61,8 +100,8 @@ def main() -> None:
             (owner_id,),
         ).fetchone()["n"] == 1
         assert conn.execute("SELECT count(*) AS n FROM identity.server_operator_events WHERE action='password_recovery'").fetchone()["n"] == 1
-        assert conn.execute("SELECT count(*) AS n FROM system.schema_migrations").fetchone()["n"] == 28
-    print("OWNER_OPERATOR_PG17_PASS migration=0029 capabilities=7 provider_admin=0 audit=append_only password_recovery=session_revocation identity_preserved=true")
+        assert conn.execute("SELECT count(*) AS n FROM system.schema_migrations").fetchone()["n"] == 29
+    print("OWNER_OPERATOR_PG17_PASS migrations=0029,0030 capabilities=7 provider_admin=1 idempotent=true audit=append_only host_attributed=true password_recovery=session_revocation identity_preserved=true")
 
 
 if __name__ == "__main__":

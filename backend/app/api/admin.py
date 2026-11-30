@@ -20,6 +20,7 @@ from app.api.admin_guards import privileged_admin_writes_available
 from app.api.platform_admin_mfa import platform_mfa_status
 from app.core.config import Settings, get_settings
 from app.modules.identity.auth_service import AuthenticatedUser
+from app.modules.provider_admin.effective_route import effective_chat_status
 
 router = APIRouter(prefix="/api/v1/admin", tags=["owner-control-center"])
 
@@ -121,6 +122,7 @@ def admin_capabilities(
             "authorized": capabilities["ai_provider_admin"],
             "available": capabilities["ai_provider_admin"] and settings.ai_provider_admin_enabled,
             "scope": "server" if settings.ai_provider_admin_enabled else "server_not_configured",
+            **effective_chat_status(settings),
         },
     }
 
@@ -148,6 +150,7 @@ def admin_overview(
                     "authorized": capabilities["ai_provider_admin"],
                     "available": capabilities["ai_provider_admin"] and settings.ai_provider_admin_enabled,
                     "scope": "server" if settings.ai_provider_admin_enabled else "server_not_configured",
+                    **effective_chat_status(settings),
                 },
             }
             commit = os.environ.get("RAHGARD_RELEASE_COMMIT", "").strip().lower()

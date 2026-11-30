@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 from typing import Annotated, Any, Literal
+from urllib.parse import urlsplit
 from uuid import UUID
 
 import psycopg
@@ -31,6 +32,7 @@ from app.modules.provider_admin.registry import (
 )
 from app.modules.provider_admin.vault import DpapiSecretVault, VaultUnavailable
 from app.modules.provider_admin.server_vault import AesGcmSecretVault
+from app.modules.provider_admin.effective_route import effective_chat_status
 
 router = APIRouter(prefix="/api/v1/admin/ai-providers", tags=["ai-provider-admin"])
 _CAPABILITIES = {"chat", "vision", "embedding", "reranking"}
@@ -195,7 +197,10 @@ def _public_profile(profile: dict[str, Any], revision: dict[str, Any] | None) ->
 
 
 def _revision_config(
-    body: ProfileWrite, vault: DpapiSecretVault, old_secret_ref: str | None
+    body: ProfileWrite,
+    vault: DpapiSecretVault,
+    old_secret_ref: str | None,
+    old_base_url: str | None = None,
 ) -> tuple[dict[str, Any], str | None]:
     probe_key = body.api_key or (
         SecretStr("present-secret-placeholder") if old_secret_ref else None
@@ -203,6 +208,13 @@ def _revision_config(
     normalized_url = validate_provider_base_config(
         body.provider_kind, body.base_url, probe_key
     )
+    if old_secret_ref and old_base_url:
+        old_origin = (urlsplit(old_base_url).scheme, urlsplit(old_base_url).netloc)
+        new_origin = (urlsplit(normalized_url).scheme, urlsplit(normalized_url).netloc)
+        if old_origin != new_origin and body.api_key is None:
+            raise ProviderConfigurationError(
+                "A new credential is required when changing provider origin"
+            )
     if (body.auth_mode == "bearer") != (probe_key is not None):
         raise ProviderConfigurationError("Authentication mode and secret do not match")
     new_ref = (
@@ -262,11 +274,16 @@ def admin_me(
     _admin(settings, registry, user)
     mfa = registry.get_admin_mfa(user.user_id) or {}
     expires = registry.step_up_expires_at(user.user_id, user.session_id)
+    inference = effective_chat_status(settings)
     return {
         "admin": True,
         "mfa_enrolled": mfa.get("enabled_at") is not None,
         "step_up_expires_at": expires.isoformat() if expires else None,
         "provisioned": True,
+        "inference_mode": inference["mode"],
+        "chat_route_state": inference["state"],
+        "active_chat_model": inference["model_id"],
+        "active_chat_revision": inference["revision"],
     }
 
 
@@ -297,6 +314,7 @@ def _save_profile(
     expected_version: int | None = None,
 ):
     previous_ref = None
+    previous_base_url = None
     created_ref = None
     if profile_id is not None:
         current = registry.get_profile(profile_id)
@@ -304,7 +322,8 @@ def _save_profile(
             raise RegistryRejected("Provider type cannot change after profile creation")
         latest = registry.latest_revision(profile_id)
         previous_ref = latest.get("secret_ref") if latest else None
-    config, secret_ref = _revision_config(body, vault, previous_ref)
+        previous_base_url = (latest.get("config") or {}).get("base_url") if latest else None
+    config, secret_ref = _revision_config(body, vault, previous_ref, previous_base_url)
     if body.api_key:
         created_ref = secret_ref
     try:

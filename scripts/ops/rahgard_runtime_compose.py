@@ -19,6 +19,7 @@ from pathlib import Path
 _KEYS = {
     "RAHGARD_PLATFORM_ADMIN_MFA_ENABLED",
     "RAHGARD_PROVIDER_ADMIN_ENABLED",
+    "RAHGARD_PROVIDER_MANAGED_CHAT_ENABLED",
     "RAHGARD_ADMIN_SECRET_DIR",
     "RAHGARD_PROVIDER_KEYRING_DIR",
     "RAHGARD_PROVIDER_VAULT_VOLUME",
@@ -81,8 +82,11 @@ def compose_args(env_file: Path, release: Path) -> tuple[list[str], dict[str, bo
     config = _read_config(env_file)
     mfa = _flag(config, "RAHGARD_PLATFORM_ADMIN_MFA_ENABLED")
     provider = _flag(config, "RAHGARD_PROVIDER_ADMIN_ENABLED")
+    managed_chat = _flag(config, "RAHGARD_PROVIDER_MANAGED_CHAT_ENABLED")
     if provider and not mfa:
         raise ConfigurationError("provider administration requires the MFA overlay")
+    if managed_chat and not provider:
+        raise ConfigurationError("managed Chat requires the provider administration overlay")
     base = release / "deploy" / "staging" / "compose.yaml"
     if not base.is_file():
         raise ConfigurationError("release Compose file is missing")
@@ -112,6 +116,7 @@ def compose_args(env_file: Path, release: Path) -> tuple[list[str], dict[str, bo
     details: dict[str, bool | str] = {
         "mfa_enabled": mfa,
         "provider_admin_enabled": provider,
+        "provider_managed_chat_enabled": managed_chat,
         "provider_vault_volume": volume,
         "admin_secret_dir": config.get("RAHGARD_ADMIN_SECRET_DIR", ""),
     }
@@ -137,13 +142,15 @@ def main() -> int:
         print(json.dumps({
             "mfa_enabled": details["mfa_enabled"],
             "provider_admin_enabled": details["provider_admin_enabled"],
+            "provider_managed_chat_enabled": details["provider_managed_chat_enabled"],
             "admin_secret_dir": details.get("admin_secret_dir", ""),
             "provider_vault_volume": details["provider_vault_volume"],
             "provider_keyring_dir": details.get("provider_keyring_dir"),
         }))
     else:
         print(json.dumps({"compose_args": command[2:], "mfa_enabled": details["mfa_enabled"],
-                          "provider_admin_enabled": details["provider_admin_enabled"]}))
+                          "provider_admin_enabled": details["provider_admin_enabled"],
+                          "provider_managed_chat_enabled": details["provider_managed_chat_enabled"]}))
     return 0
 
 

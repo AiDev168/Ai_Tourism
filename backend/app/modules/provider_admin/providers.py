@@ -32,6 +32,7 @@ from app.modules.integrations.chat_adapter import (
 CAPABILITIES = frozenset({"chat", "vision", "embedding", "reranking"})
 TEST_MAX_OUTPUT_TOKENS = 64
 _MAX_RESPONSE_BYTES = 65_536
+_APPROVED_REMOTE_PROVIDER_HOSTS = frozenset({"api.gapgpt.app", "llm.hinaa.ir"})
 logger = logging.getLogger("ai_tourism.provider_admin.transport")
 _TEST_PNG = base64.b64encode(
     bytes.fromhex(
@@ -197,12 +198,13 @@ def validate_provider_base_config(
         if parsed.path.rstrip("/") not in {"", "/v1"}:
             raise ProviderConfigurationError("LM Studio base path is unsupported")
     elif provider_kind == "openai_compatible":
-        # Do not treat the OpenAI-compatible label as approval for arbitrary
-        # hosts. The owner account host remains explicitly pinned until its
-        # actual service contract is verified.
+        # OpenAI compatibility is not permission to address arbitrary hosts.
+        # These are the only owner-approved remote HTTPS origins; the request
+        # transport independently resolves and pins the selected host.
+        hostname = (parsed.hostname or "").lower().rstrip(".")
         if (
             parsed.scheme != "https"
-            or parsed.hostname != "api.gapgpt.app"
+            or hostname not in _APPROVED_REMOTE_PROVIDER_HOSTS
             or parsed.port not in (None, 443)
             or parsed.path.rstrip("/") != "/v1"
         ):
@@ -211,6 +213,8 @@ def validate_provider_base_config(
             raise ProviderConfigurationError("Remote provider API key is required")
     else:
         raise ProviderConfigurationError("Provider type is unsupported")
+    if provider_kind == "openai_compatible":
+        return f"https://{hostname}/v1"
     return urlunsplit((parsed.scheme, parsed.netloc, parsed.path.rstrip("/"), "", ""))
 
 
@@ -228,11 +232,14 @@ def validate_chat_config(config: ChatProviderConfig) -> str:
     return validate_provider_base_config(config.provider_kind, config.base_url, config.api_key)
 
 
-def _resolve_public_gapgpt_addresses(host: str) -> tuple[str, ...]:
+def _resolve_approved_public_addresses(host: str) -> tuple[str, ...]:
+    normalized_host = host.lower().rstrip(".")
+    if normalized_host not in _APPROVED_REMOTE_PROVIDER_HOSTS:
+        raise ProviderConfigurationError("Provider endpoint resolution is not allowed")
     try:
         addresses = {
             ipaddress.ip_address(item[4][0])
-            for item in socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+            for item in socket.getaddrinfo(normalized_host, 443, type=socket.SOCK_STREAM)
         }
     except OSError:
         raise ProviderTransportError("Provider is unavailable") from None
@@ -241,18 +248,19 @@ def _resolve_public_gapgpt_addresses(host: str) -> tuple[str, ...]:
     return tuple(sorted(str(address) for address in addresses))
 
 
-class _PinnedGapGptBackend(httpcore.AnyIOBackend):
+class _PinnedProviderBackend(httpcore.AnyIOBackend):
     """Pin TCP to the validated IP while retaining hostname TLS verification."""
 
-    def __init__(self, addresses: tuple[str, ...]):
+    def __init__(self, hostname: str, addresses: tuple[str, ...]):
         super().__init__()
-        if not addresses:
+        if hostname not in _APPROVED_REMOTE_PROVIDER_HOSTS or not addresses:
             raise ProviderConfigurationError("Provider endpoint resolution is not allowed")
+        self._hostname = hostname
         self._address = addresses[0]
 
     def pinned_host(self, host: str, port: int) -> str:
         return (
-            self._address if host.lower().rstrip(".") == "api.gapgpt.app" and port == 443 else host
+            self._address if host.lower().rstrip(".") == self._hostname and port == 443 else host
         )
 
     async def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
@@ -261,13 +269,15 @@ class _PinnedGapGptBackend(httpcore.AnyIOBackend):
         )
 
 
-def _pinned_gapgpt_transport(addresses: tuple[str, ...]) -> httpx.AsyncHTTPTransport:
+def _pinned_provider_transport(
+    hostname: str, addresses: tuple[str, ...]
+) -> httpx.AsyncHTTPTransport:
     # HTTPX has no public resolver hook. Build its standard httpcore pool with
     # a pinned backend; TLS still verifies the original request hostname.
     transport = httpx.AsyncHTTPTransport(trust_env=False, retries=0)
     transport._pool = httpcore.AsyncConnectionPool(
         ssl_context=httpx.create_ssl_context(verify=True),
-        network_backend=_PinnedGapGptBackend(addresses),
+        network_backend=_PinnedProviderBackend(hostname, addresses),
         retries=0,
     )
     return transport
@@ -638,8 +648,9 @@ class OpenAiCompatibleProviderAdapter:
     ) -> tuple[int, bytes]:
         transport = self.transport
         if self.config.provider_kind == "openai_compatible" and transport is None:
-            addresses = await asyncio.to_thread(_resolve_public_gapgpt_addresses, "api.gapgpt.app")
-            transport = _pinned_gapgpt_transport(addresses)
+            hostname = urlsplit(self.base_url).hostname or ""
+            addresses = await asyncio.to_thread(_resolve_approved_public_addresses, hostname)
+            transport = _pinned_provider_transport(hostname, addresses)
         # A local model can take longer than a hosted endpoint while emitting
         # the strict structured intake contract. LM Studio URLs are validated
         # as numeric loopback only, and the provider profile itself is already

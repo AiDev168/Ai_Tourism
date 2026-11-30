@@ -34,6 +34,7 @@ MIGRATION_IDS = (
     "0027_server_ai_provider_admin",
     "0028_server_ai_provider_actor_context",
     "0029_server_operator_owner_bootstrap",
+    "0030_server_operator_provider_admin_grant",
 )
 MIGRATION_FILES = (
     "024_partner_review_audit_actions.sql",
@@ -42,6 +43,7 @@ MIGRATION_FILES = (
     "027_server_ai_provider_admin.sql",
     "028_server_ai_provider_actor_context.sql",
     "029_server_operator_owner_bootstrap.sql",
+    "030_server_operator_provider_admin_grant.sql",
 )
 CAPABILITIES = (
     ("partner", "admin_overview_read"),
@@ -109,7 +111,7 @@ def _verify_database(conn, marker: str) -> None:
     if (row["db"] != DATABASE or row["db_role"] != DATABASE_ROLE
             or not row["is_superuser"] or not 170000 <= row["version_num"] < 180000
             or row["port"] == 55433 or row["marker_count"] != 1 or row["marker"] != marker
-            or row["ledger_count"] != 28
+            or row["ledger_count"] != 29
             or row["latest"] != MIGRATION_IDS[-1] or row["local_admin_sql"]):
         raise OwnerOperatorBlocked("database_identity_or_ledger_mismatch")
     expected = _migration_hashes()
@@ -280,6 +282,68 @@ def recover_password(conn, owner, password: str, *, actor: str = OPERATOR_PRINCI
     return int(changed)
 
 
+def grant_provider_admin(conn, owner, *, actor: str = OPERATOR_PRINCIPAL) -> bool:
+    """Grant provider administration only to the already bootstrapped Owner."""
+    if actor != OPERATOR_PRINCIPAL:
+        raise OwnerOperatorBlocked("authorized_ssh_operator_required")
+    if owner.get("account_status") != "active" or owner.get("is_synthetic") is not False:
+        raise OwnerOperatorBlocked("selected_account_not_active_or_not_eligible")
+    user_id = owner["user_id"]
+    if not conn.execute(
+        "SELECT 1 FROM identity.server_operator_events "
+        "WHERE target_user_id=%s AND action='owner_bootstrap' LIMIT 1", (user_id,),
+    ).fetchone():
+        raise OwnerOperatorBlocked("selected_account_is_not_the_bootstrapped_owner")
+    if not conn.execute(
+        "SELECT 1 FROM identity.platform_admin_mfa "
+        "WHERE user_id=%s AND enabled_at IS NOT NULL", (user_id,),
+    ).fetchone():
+        raise OwnerOperatorBlocked("selected_owner_mfa_not_enrolled")
+    partner_grants = {
+        row["capability"] for row in conn.execute(
+            "SELECT capability FROM partner.platform_grants "
+            "WHERE user_id=%s AND revoked_at IS NULL", (user_id,),
+        ).fetchall()
+    }
+    catalogue_grants = {
+        row["capability"] for row in conn.execute(
+            "SELECT capability FROM identity.catalogue_review_grants "
+            "WHERE user_id=%s AND revoked_at IS NULL", (user_id,),
+        ).fetchall()
+    }
+    if partner_grants != {"admin_overview_read", "organization_review", "service_review", "offer_review"} \
+            or catalogue_grants != {"candidate_review", "source_review", "catalogue_publish"}:
+        raise OwnerOperatorBlocked("existing_owner_capability_set_mismatch")
+    if conn.execute(
+        "SELECT 1 FROM identity.ai_provider_admin_grants WHERE user_id=%s AND revoked_at IS NULL",
+        (user_id,),
+    ).fetchone():
+        return False
+    reason = "T02 authorized provider administration for existing Server Owner"
+    conn.execute(
+        """INSERT INTO identity.ai_provider_admin_grants
+             (user_id,granted_by,granted_by_operator,grant_reason)
+           VALUES (%s,NULL,%s,%s)
+           ON CONFLICT(user_id) DO UPDATE SET granted_at=pg_catalog.now(),granted_by=NULL,
+             granted_by_operator=EXCLUDED.granted_by_operator,grant_reason=EXCLUDED.grant_reason,
+             revoked_at=NULL,revoked_by=NULL,revoke_reason=NULL""",
+        (user_id, actor, reason),
+    )
+    conn.execute(
+        """INSERT INTO identity.ai_provider_admin_grant_events
+             (actor_user_id,actor_principal,target_user_id,action,reason)
+           VALUES (NULL,%s,%s,'granted',%s)""",
+        (actor, user_id, reason),
+    )
+    conn.execute(
+        """INSERT INTO identity.server_operator_events
+             (actor_principal,target_user_id,action,reason)
+           VALUES (%s,%s,'provider_admin_grant',%s)""",
+        (actor, user_id, reason),
+    )
+    return True
+
+
 def _selected_email() -> str:
     return getpass.getpass("Existing Owner account email (hidden): ").strip()
 
@@ -308,6 +372,7 @@ def main() -> int:
     mode.add_argument("--list-candidates", action="store_true")
     mode.add_argument("--bootstrap-owner", action="store_true")
     mode.add_argument("--recover-password", action="store_true")
+    mode.add_argument("--grant-provider-admin", action="store_true")
     parser.add_argument("--apply", action="store_true", help="Apply after the dry-run checks.")
     args = parser.parse_args()
     conn = None
@@ -340,7 +405,7 @@ def main() -> int:
                 if _active_admin_exists(conn):
                     raise OwnerOperatorBlocked("initial_owner_bootstrap_already_consumed")
                 print("DRY_RUN: selected active existing account is eligible; no account or grant was changed.")
-        else:
+        elif args.recover_password:
             password = _password_pair() if args.apply else ""
             if args.apply:
                 phrase = getpass.getpass("Type RECOVER EXISTING ACCOUNT to continue: ")
@@ -353,6 +418,24 @@ def main() -> int:
                 print(f"APPLIED: same-account password recovered; active sessions revoked={revoked}.")
             else:
                 print("DRY_RUN: selected active existing account is eligible; no credential or session was changed.")
+        else:
+            if args.apply:
+                phrase = getpass.getpass("Type GRANT PROVIDER ADMIN TO EXISTING OWNER to continue: ")
+                if phrase != "GRANT PROVIDER ADMIN TO EXISTING OWNER":
+                    raise OwnerOperatorBlocked("provider_grant_confirmation_missing")
+                with conn.transaction():
+                    conn.execute("SELECT pg_advisory_xact_lock(%s)", (BOOTSTRAP_LOCK_KEY,))
+                    owner = _require_selected_account(conn, email, lock=True)
+                    changed = grant_provider_admin(conn, owner)
+                print("APPLIED: provider administration granted to the already bootstrapped Owner." if changed
+                      else "NO_CHANGE: the existing Owner already has provider administration.")
+            else:
+                if not conn.execute(
+                    "SELECT 1 FROM identity.server_operator_events "
+                    "WHERE target_user_id=%s AND action='owner_bootstrap' LIMIT 1", (owner["user_id"],),
+                ).fetchone():
+                    raise OwnerOperatorBlocked("selected_account_is_not_the_bootstrapped_owner")
+                print("DRY_RUN: selected account is the existing bootstrapped Owner; no grant was changed.")
         return 0
     except (OwnerOperatorBlocked, psycopg.Error, OSError, ValueError) as exc:
         message = str(exc) if isinstance(exc, OwnerOperatorBlocked) else "operator_operation_failed"

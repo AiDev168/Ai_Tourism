@@ -10,7 +10,12 @@ export type ProviderProfile = {
 export type ProfileInput = Omit<ProviderProfile, 'id' | 'version' | 'secret_configured'> & { api_key?: string };
 export type ProviderRevision = { revision: string; profile_id: string; profile_name: string; capability: ProviderCapability; model_id: string; validation_status: 'pending' | 'valid' | 'invalid' | 'unavailable'; validated_at: string | null; active: boolean };
 export type ActiveRoute = { capability: ProviderCapability; profile_id: string | null; profile_name: string | null; revision: string | null; model_id: string | null; active: boolean; version: number };
-export type AdminMe = { admin: boolean; mfa_enrolled: boolean; step_up_expires_at: string | null; provisioned: boolean };
+export type AdminMe = {
+  admin: boolean; mfa_enrolled: boolean; step_up_expires_at: string | null; provisioned: boolean;
+  inference_mode?: 'server' | 'managed' | 'disabled';
+  chat_route_state?: 'configured' | 'fallback_configured' | 'unavailable' | 'disabled' | 'not_configured' | 'not_validated' | 'ready_to_activate';
+  active_chat_model?: string | null; active_chat_revision?: string | null;
+};
 export type AdminAuditEvent = { action: string; actor: string; target: string | null; result: string; created_at: string };
 export type AdminUsage = { capability: ProviderCapability; revision_id: string | null; profile_name: string | null; model_id: string | null; calls: number; successes: number; failures: number; latency_ms_avg: number | null; period_start: string };
 export type ModelDiscovery = { models: string[]; status: 'reachable' | 'unavailable'; capability_support: CapabilitySupportMap };

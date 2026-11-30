@@ -16,8 +16,8 @@ from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 
 from check_rahgard_v2_ledger import (
     BASE_NUMBERS, CURRENT_BASE_NUMBERS, CURRENT_TARGET_NUMBERS,
-    check, check_current_0028_snapshot, check_current_snapshot,
-    current_migration_blobs, migration_blobs,
+    check, check_current_0028_snapshot, check_current_0029_snapshot, check_current_snapshot,
+    current_0029_migration_blobs, current_migration_blobs, migration_blobs,
 )
 
 PG_IMAGE = "sha256:a30c041297b2306a8bb79cc6ed737f16bfca3078a3024324bb8115b302e83535"
@@ -355,6 +355,7 @@ def rehearse(args: argparse.Namespace) -> dict:
     base = [f'{row["migration_id"]}|{row["sha256"]}' for row in migration_rows]
     current_0023 = migration_rows[-1]["migration_id"] == "0023_partner_trip_responses"
     current_0028 = migration_rows[-1]["migration_id"] == "0028_server_ai_provider_actor_context"
+    current_0029 = migration_rows[-1]["migration_id"] == "0029_server_operator_owner_bootstrap"
     if current_0023:
         expected = check_current_snapshot(manifest, args.source_sha)
         base_numbers = CURRENT_BASE_NUMBERS
@@ -365,6 +366,11 @@ def rehearse(args: argparse.Namespace) -> dict:
         base_numbers = (*CURRENT_BASE_NUMBERS, 24, 25, 26, 27, 28)
         target_numbers = (29,)
         blobs = current_migration_blobs(args.source_sha)
+    elif current_0029:
+        expected = check_current_0029_snapshot(manifest, args.source_sha)
+        base_numbers = (*CURRENT_BASE_NUMBERS, 24, 25, 26, 27, 28, 29)
+        target_numbers = (30,)
+        blobs = current_0029_migration_blobs(args.source_sha)
     else:
         expected = check(manifest, args.source_sha)
         base_numbers = BASE_NUMBERS
@@ -446,6 +452,7 @@ def rehearse(args: argparse.Namespace) -> dict:
             "RAHGARD_PILOT_MIGRATION_0027_SHA256": recorded_hashes["0027_server_ai_provider_admin"],
             "RAHGARD_PILOT_MIGRATION_0028_SHA256": recorded_hashes["0028_server_ai_provider_actor_context"],
             "RAHGARD_PILOT_MIGRATION_0029_SHA256": recorded_hashes["0029_server_operator_owner_bootstrap"],
+            "RAHGARD_PILOT_MIGRATION_0030_SHA256": recorded_hashes.get("0030_server_operator_provider_admin_grant", ""),
         }
         elapsed = {}
         for position, number in enumerate(target_numbers):
@@ -513,6 +520,9 @@ def rehearse(args: argparse.Namespace) -> dict:
                 # validate its exact principal constraints after commit.
                 require(sql(container, "SELECT (SELECT rolsuper FROM pg_roles WHERE rolname=current_user)" ) == "t",
                         "0029 rehearsal must run as the restored database owner")
+            if number == 30:
+                require(sql(container, "SELECT (SELECT rolsuper FROM pg_roles WHERE rolname=current_user)") == "t",
+                        "0030 operator-attributed provider grant migration must run as the restored database owner")
             try:
                 migration_input = source_for_psql
                 if number in (27, 28):
@@ -650,6 +660,29 @@ def rehearse(args: argparse.Namespace) -> dict:
                   AND (SELECT count(*)=1 AND bool_and(tgenabled='O') FROM pg_trigger
                        WHERE tgrelid='identity.server_operator_events'::regclass AND NOT tgisinternal)
             """) == "t", "0029 server-operator audit/actor constraints or least-privilege assertions failed")
+        if current_0029:
+            require(sql(container, """
+                SELECT (SELECT count(*)=29 FROM system.schema_migrations)
+                  AND (SELECT max(migration_id)='0030_server_operator_provider_admin_grant' FROM system.schema_migrations)
+                  AND (SELECT NOT attnotnull FROM pg_attribute
+                       WHERE attrelid='identity.ai_provider_admin_grants'::regclass AND attname='granted_by' AND NOT attisdropped)
+                  AND (SELECT NOT attnotnull FROM pg_attribute
+                       WHERE attrelid='identity.ai_provider_admin_grant_events'::regclass AND attname='actor_user_id' AND NOT attisdropped)
+                  AND (SELECT count(*)=2 FROM pg_constraint
+                       WHERE conrelid IN ('identity.ai_provider_admin_grants'::regclass,
+                                          'identity.ai_provider_admin_grant_events'::regclass)
+                         AND conname IN ('ai_provider_admin_grants_grant_actor_check',
+                                         'ai_provider_admin_grant_events_actor_check'))
+                  AND (SELECT pg_get_constraintdef(oid) LIKE '%provider_admin_grant%'
+                       FROM pg_constraint WHERE conrelid='identity.server_operator_events'::regclass
+                         AND conname='server_operator_events_action_check')
+                  AND NOT has_table_privilege('ai_tourism_app','identity.ai_provider_admin_grants','SELECT')
+                  AND NOT has_table_privilege('ai_tourism_app','identity.ai_provider_admin_grant_events','SELECT')
+                  AND NOT has_table_privilege('ai_tourism_app','identity.server_operator_events','INSERT')
+                  AND (SELECT count(*)=0 FROM identity.ai_provider_admin_grants)
+                  AND (SELECT count(*)=0 FROM identity.ai_provider_admin_grant_events)
+                  AND (SELECT count(*)=0 FROM identity.server_operator_events WHERE action='provider_admin_grant')
+            """) == "t", "0030 host-attributed provider grant constraints or privilege boundaries failed")
         api_checks = {}
         for image in args.runtime_image:
             api_checks[image] = check_api(container, image, label, before["knowledge.production_destinations"])
@@ -665,10 +698,12 @@ def rehearse(args: argparse.Namespace) -> dict:
             "data_counts_preserved": after == before,
             "restore_isolated_networkless": True,
             "migration_0029_rehearsal": "passed" if current_0028 else None,
+            "migration_0030_rehearsal": "passed" if current_0029 else None,
             "migration_sql_source_sha": args.source_sha, "postgresql_image_id": PG_IMAGE,
             "before_migration_count": len(base_numbers), "after_migration_count": len(base),
             "after_ledger": base,
             "migration_0029_sha256": base[-1].split("|", 1)[1] if current_0028 else None,
+            "migration_0030_sha256": base[-1].split("|", 1)[1] if current_0029 else None,
             "migration_seconds": elapsed,
             "counts_before": before, "counts_after": after, "new_share_response_rows": 0,
             "interrupted_0024_transaction": "rolled back; baseline ledger, data counts and review constraint unchanged",
@@ -676,6 +711,7 @@ def rehearse(args: argparse.Namespace) -> dict:
             "catalog_security_comparison": catalog_changes,
             "rls_and_app_grants": "passed", "isolation": "network none, no published ports, tmpfs data",
             "rehearsal_scope": "actual-0023-ledger" if current_0023 else
+                "actual-0029-ledger" if current_0029 else
                 "actual-0028-ledger" if current_0028 else "historical-0021-ledger",
             "runtime_image_checks": api_checks,
             "isolated_apex_auth": apex_auth,

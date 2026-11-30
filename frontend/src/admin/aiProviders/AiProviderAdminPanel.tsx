@@ -79,10 +79,11 @@ const capabilityCopy = {
 
 type Props = { locale: Locale; csrfToken: string };
 type PanelState = { profiles: ProviderProfile[]; routes: ActiveRoute[]; revisions: ProviderRevision[]; audit: AdminAuditEvent[]; usage: AdminUsage[]; fallbacks: Record<ProviderCapability, FallbackPolicy> };
-type FormState = { id?: string; version?: number; name: string; provider_kind: ProviderProfile['provider_kind']; base_url: string; auth_mode: ProviderProfile['auth_mode']; enabled: boolean; timeout_seconds: number; concurrency_limit: number; capabilities: Partial<Record<ProviderCapability, { model_id: string; max_tokens: number }>>; api_key: string };
+type ProviderPreset = 'hinaa_server' | 'gapgpt' | 'lm_studio';
+type FormState = { id?: string; version?: number; name: string; preset: ProviderPreset; original_base_url?: string; provider_kind: ProviderProfile['provider_kind']; base_url: string; auth_mode: ProviderProfile['auth_mode']; enabled: boolean; timeout_seconds: number; concurrency_limit: number; capabilities: Partial<Record<ProviderCapability, { model_id: string; max_tokens: number }>>; api_key: string };
 const emptyFallback = (capability: ProviderCapability): FallbackPolicy => ({ capability, enabled: false, ordered_revision_ids: [] });
 const emptyFallbacks = (): Record<ProviderCapability, FallbackPolicy> => Object.fromEntries(capabilities.map(capability => [capability, emptyFallback(capability)])) as Record<ProviderCapability, FallbackPolicy>;
-const freshForm = (): FormState => ({ name: '', provider_kind: 'lm_studio', base_url: 'http://127.0.0.1:1234/v1', auth_mode: 'none', enabled: true, timeout_seconds: 30, concurrency_limit: 2, capabilities: { chat: { model_id: '', max_tokens: 800 } }, api_key: '' });
+const freshForm = (): FormState => ({ name: '', preset: 'lm_studio', provider_kind: 'lm_studio', base_url: 'http://127.0.0.1:1234/v1', auth_mode: 'none', enabled: true, timeout_seconds: 30, concurrency_limit: 2, capabilities: { chat: { model_id: '', max_tokens: 800 } }, api_key: '' });
 const emptyPanel: PanelState = { profiles: [], routes: [], revisions: [], audit: [], usage: [], fallbacks: emptyFallbacks() };
 
 export function AiProviderAdminPanel({ locale, csrfToken }: Props) {
@@ -156,7 +157,12 @@ export function AiProviderAdminPanel({ locale, csrfToken }: Props) {
   const saveProfile = async (event: FormEvent) => {
     event.preventDefault(); if (!form) return; setBusy(true); setError(''); setNotice('');
     try {
-      const { id, version, api_key, ...profileInput } = form;
+      const { id, version, api_key } = form;
+      const profileInput = {
+        name: form.name, provider_kind: form.provider_kind, base_url: form.base_url,
+        auth_mode: form.auth_mode, enabled: form.enabled, timeout_seconds: form.timeout_seconds,
+        concurrency_limit: form.concurrency_limit, capabilities: form.capabilities,
+      };
       if (id && version !== undefined) await providerAdminApi.updateProfile(csrfToken, id, { ...profileInput, ...(api_key ? { api_key } : {}), expected_version: version });
       else await providerAdminApi.createProfile(csrfToken, { ...profileInput, ...(api_key ? { api_key } : {}) });
       if (id) {
@@ -182,7 +188,8 @@ export function AiProviderAdminPanel({ locale, csrfToken }: Props) {
     });
   };
   const patchBinding = (capability: ProviderCapability, field: 'model_id' | 'max_tokens', value: string) => setForm(current => current ? ({ ...current, capabilities: { ...current.capabilities, [capability]: { ...current.capabilities[capability], model_id: current.capabilities[capability]?.model_id ?? '', max_tokens: current.capabilities[capability]?.max_tokens ?? 800, [field]: field === 'max_tokens' ? Number(value) : value } } }) : current);
-  const startEdit = (profile: ProviderProfile) => setForm({ id: profile.id, version: profile.version, name: profile.name, provider_kind: profile.provider_kind, base_url: profile.base_url, auth_mode: profile.auth_mode, enabled: profile.enabled, timeout_seconds: profile.timeout_seconds, concurrency_limit: profile.concurrency_limit, capabilities: Object.fromEntries(Object.entries(profile.capabilities).map(([key, binding]) => [key, { model_id: binding?.model_id ?? '', max_tokens: binding?.max_tokens ?? 800 }])) as FormState['capabilities'], api_key: '' });
+  const presetFor = (profile: ProviderProfile): ProviderPreset => profile.provider_kind === 'lm_studio' ? 'lm_studio' : profile.base_url === 'https://llm.hinaa.ir/v1' ? 'hinaa_server' : 'gapgpt';
+  const startEdit = (profile: ProviderProfile) => setForm({ id: profile.id, version: profile.version, name: profile.name, preset: presetFor(profile), original_base_url: profile.base_url, provider_kind: profile.provider_kind, base_url: profile.base_url, auth_mode: profile.auth_mode, enabled: profile.enabled, timeout_seconds: profile.timeout_seconds, concurrency_limit: profile.concurrency_limit, capabilities: Object.fromEntries(Object.entries(profile.capabilities).map(([key, binding]) => [key, { model_id: binding?.model_id ?? '', max_tokens: binding?.max_tokens ?? 800 }])) as FormState['capabilities'], api_key: '' });
   const mutate = async (action: () => Promise<unknown>) => { setBusy(true); setError(''); setNotice(''); try { await action(); setNotice(copy.success); await reload(); } catch { setError(copy.failed); } finally { setBusy(false); } };
   const toggleFallbackRevision = (capability: ProviderCapability, revisionId: string, checked: boolean) => setFallbackDrafts(current => {
     const currentPolicy = current[capability];
@@ -205,6 +212,26 @@ export function AiProviderAdminPanel({ locale, csrfToken }: Props) {
   const routeByCapability = useMemo(() => Object.fromEntries(data.routes.map(route => [route.capability, route])) as Partial<Record<ProviderCapability, ActiveRoute>>, [data.routes]);
   const validatedRevisions = (capability: ProviderCapability) => data.revisions.filter(revision => revision.capability === capability && revision.validation_status === 'valid' && data.profiles.some(profile => profile.id === revision.profile_id && profile.enabled));
   const capabilityTestStatus = (result: ConnectionTest) => result.actual_inference_passed ? capabilityLabels.inferencePassed : result.status === 'model_not_found' ? capabilityLabels.modelNotFound : result.status === 'unsupported' ? capabilityLabels.unsupported : result.status === 'authentication_failed' ? capabilityLabels.authenticationFailed : result.status === 'unavailable' ? capabilityLabels.unavailable : result.test_kind === 'inference' ? capabilityLabels.inferenceFailed : capabilityLabels.modelsReachable;
+  const routeStatusText = (state?: AdminMe['chat_route_state']) => {
+    if (state === 'fallback_configured') {
+      return locale === 'fa-IR'
+        ? '\u0645\u0633\u06cc\u0631 \u062c\u0627\u06cc\u06af\u0632\u06cc\u0646 \u062a\u0623\u06cc\u06cc\u062f\u0634\u062f\u0647 \u062f\u0631 \u062d\u0627\u0644 \u062e\u062f\u0645\u062a \u0627\u0633\u062a'
+        : locale === 'ar'
+          ? '\u064a\u062e\u062f\u0645 \u0627\u0644\u0645\u0633\u0627\u0631 \u0627\u0644\u0628\u062f\u064a\u0644 \u0627\u0644\u0645\u0639\u062a\u0645\u062f \u0627\u0644\u0637\u0644\u0628\u0627\u062a'
+          : 'An explicitly approved fallback route is serving requests';
+    }
+    const labels = {
+      'fa-IR': { configured: 'مسیر انتخاب‌شده آماده است', unavailable: 'ارائه‌دهندهٔ فعال در دسترس نیست', disabled: 'استنتاج غیرفعال است', not_configured: 'هنوز ارائه‌دهنده‌ای تنظیم نشده', not_validated: 'نمایه ثبت شده اما اعتبارسنجی نشده', ready_to_activate: 'نسخهٔ اعتبارسنجی‌شده آماده فعال‌سازی است' },
+      'en-US': { configured: 'The selected route is ready', fallback_configured: 'An explicitly approved fallback route is serving requests', unavailable: 'The active provider is unavailable', disabled: 'Inference is disabled', not_configured: 'No provider is configured yet', not_validated: 'A profile exists but is not validated', ready_to_activate: 'A validated revision is ready to activate' },
+      ar: { configured: 'المسار المحدد جاهز', unavailable: 'المزوّد النشط غير متاح', disabled: 'الاستدلال متوقف', not_configured: 'لم تتم تهيئة مزوّد بعد', not_validated: 'يوجد ملف إعداد لكنه غير معتمد', ready_to_activate: 'مراجعة معتمدة جاهزة للتفعيل' },
+    }[locale];
+    return labels[state ?? 'disabled'];
+  };
+  const modeText = me?.inference_mode === 'managed'
+    ? (locale === 'fa-IR' ? 'مسیر مدیریت‌شدهٔ سرور' : locale === 'ar' ? 'مسار الخادم المُدار' : 'Managed server provider')
+    : me?.inference_mode === 'server'
+      ? (locale === 'fa-IR' ? 'مسیر فعلی سرور' : locale === 'ar' ? 'مسار الخادم الحالي' : 'Existing server route')
+      : (locale === 'fa-IR' ? 'بدون مسیر استنتاج' : locale === 'ar' ? 'لا يوجد مسار استدلال' : 'No inference route');
   const discover = async (profileId: string) => {
     setBusy(true); setError('');
     try { const result = await providerAdminApi.discoverModels(csrfToken, profileId); setDiscovered(current => ({ ...current, [profileId]: result })); }
@@ -235,7 +262,8 @@ export function AiProviderAdminPanel({ locale, csrfToken }: Props) {
   if (error === 'unauthenticated') return <main className="provider-admin" dir={locale === 'en-US' ? 'ltr' : 'rtl'}><h1>{copy.title}</h1><p role="status">{locale === 'en-US' ? 'Sign in with your approved Rahgard account to continue.' : locale === 'fa-IR' ? '\u0628\u0627 \u062d\u0633\u0627\u0628 \u062a\u0623\u06cc\u06cc\u062f\u0634\u062f\u0647\u200c\u06cc \u0631\u0647\u06af\u0631\u062f \u0648\u0627\u0631\u062f \u0634\u0648\u06cc\u062f.' : '\u0633\u062c\u0651\u0644 \u0627\u0644\u062f\u062e\u0648\u0644 \u0628\u062d\u0633\u0627\u0628 \u0631\u0647\u06af\u0631\u062f \u0627\u0644\u0645\u0639\u062a\u0645\u062f \u0644\u0644\u0645\u062a\u0627\u0628\u0639\u0629.'}</p></main>;
   if (error === 'forbidden' || (me && !me.admin)) return <main className="provider-admin" dir={locale === 'en-US' ? 'ltr' : 'rtl'}><h1>{copy.title}</h1><p role="alert">{copy.forbidden}</p></main>;
   return <main className="provider-admin" dir={locale === 'en-US' ? 'ltr' : 'rtl'}>
-    <header><h1>{copy.title}</h1><p>{copy.intro}</p></header>
+      <header><h1>{copy.title}</h1><p>{copy.intro}</p></header>
+      {me && <section className="provider-admin-card" aria-live="polite"><h2>{copy.status}</h2><p>{modeText} · {routeStatusText(me.chat_route_state)}{me.active_chat_model ? ` · ${me.active_chat_model}` : ''}</p></section>}
     {error && <p className="provider-admin-error" role="alert">{error === 'forbidden' ? copy.forbidden : error === 'partial' ? (locale === 'fa-IR' ? 'بخشی از تنظیمات دریافت نشد؛ بخش‌های دیگر در دسترس‌اند. دوباره تلاش کنید.' : locale === 'ar' ? 'تعذّر تحميل بعض الإعدادات؛ الأقسام الأخرى متاحة. حاول مرة أخرى.' : 'Some settings could not be loaded. Other sections remain available; please retry.') : copy.failed}</p>}
     {notice && <p className="provider-admin-notice" role="status">{notice}</p>}
     {recoveryCodes.length > 0 && <section className="provider-admin-card" role="alert"><h2>{copy.recovery}</h2><ul>{recoveryCodes.map(value => <li key={value}><code>{value}</code></li>)}</ul><button type="button" onClick={() => setRecoveryCodes([])}>{copy.closeRecovery}</button></section>}
@@ -270,10 +298,10 @@ export function AiProviderAdminPanel({ locale, csrfToken }: Props) {
         {form && <form className="provider-admin-form" onSubmit={event => void saveProfile(event)}>
           <h3>{form.id ? copy.edit : copy.add}</h3>
           <label>{copy.name}<input required maxLength={80} value={form.name} onChange={event => setForm({ ...form, name: event.target.value })} /></label>
-          <label>{copy.kind}<select disabled={Boolean(form.id)} value={form.provider_kind} onChange={event => { const provider_kind = event.target.value as FormState['provider_kind']; setForm({ ...form, provider_kind, base_url: provider_kind === 'lm_studio' ? 'http://127.0.0.1:1234/v1' : '', auth_mode: provider_kind === 'lm_studio' ? 'none' : 'bearer' }); }}><option value="lm_studio">{copy.local}</option><option value="openai_compatible">{copy.compatible}</option></select></label>
-          <label>{copy.endpoint}<input type="url" required value={form.base_url} onChange={event => setForm({ ...form, base_url: event.target.value })} /></label>
-          <label>{copy.auth}<select value={form.auth_mode} onChange={event => setForm({ ...form, auth_mode: event.target.value as FormState['auth_mode'] })}><option value="none">{copy.none}</option><option value="bearer">{copy.bearer}</option></select></label>
-          {form.auth_mode === 'bearer' && <label>{copy.secret}<input type="password" autoComplete="new-password" value={form.api_key} onChange={event => setForm({ ...form, api_key: event.target.value })} /></label>}
+          <label>{copy.kind}<select value={form.preset} onChange={event => { const preset = event.target.value as ProviderPreset; const remote = preset !== 'lm_studio'; setForm({ ...form, preset, provider_kind: remote ? 'openai_compatible' : 'lm_studio', base_url: preset === 'hinaa_server' ? 'https://llm.hinaa.ir/v1' : preset === 'gapgpt' ? 'https://api.gapgpt.app/v1' : 'http://127.0.0.1:1234/v1', auth_mode: remote ? 'bearer' : 'none', api_key: '' }); }}><option value="hinaa_server">{locale === 'fa-IR' ? 'مدل سرور هینا' : locale === 'ar' ? 'مزود خادم هينا' : 'Hinaa server provider'}</option><option value="gapgpt">GapGPT</option><option value="lm_studio">{copy.local}</option></select></label>
+          <label>{copy.endpoint}<input type="url" required readOnly value={form.base_url} /></label>
+          {form.preset === 'lm_studio' && <p>{locale === 'fa-IR' ? 'نشانی loopback به ماشینی اشاره دارد که API رهگرد روی آن اجرا می‌شود؛ این نشانی به لپ‌تاپ شما اشاره نمی‌کند.' : locale === 'ar' ? 'يشير عنوان loopback إلى الجهاز الذي يعمل عليه API رهگرد، وليس إلى حاسوبك المحمول تلقائياً.' : 'Loopback addresses refer to the machine running the Rahgard API, not automatically to your laptop.'}</p>}
+          {form.auth_mode === 'bearer' && <label>{copy.secret}<input type="password" autoComplete="new-password" required={!form.id || form.base_url !== form.original_base_url} value={form.api_key} onChange={event => setForm({ ...form, api_key: event.target.value })} /></label>}
           <label>{copy.timeout}<input type="number" min={1} max={60} value={form.timeout_seconds} onChange={event => setForm({ ...form, timeout_seconds: Number(event.target.value) })} /></label>
           <label>{copy.concurrency}<input type="number" min={1} max={10} value={form.concurrency_limit} onChange={event => setForm({ ...form, concurrency_limit: Number(event.target.value) })} /></label>
           <p>{capabilityLabels.discoverBeforeConfig}</p>

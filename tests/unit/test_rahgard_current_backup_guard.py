@@ -319,6 +319,40 @@ def test_0029_live_executor_binds_backup_and_exact_sql_not_stale_release_marker(
     assert "docker compose down -v" not in source
 
 
+def test_0030_provider_grant_migration_binds_exact_0028_0029_and_current_checksum():
+    source = (ROOT / "engineering/pilot/sql/030_server_operator_provider_admin_grant.sql").read_bytes()
+    values = {
+        "RAHGARD_PILOT_DATABASE_MARKER": "a" * 32,
+        "RAHGARD_PILOT_MIGRATION_0028_SHA256": "b" * 64,
+        "RAHGARD_PILOT_MIGRATION_0029_SHA256": "c" * 64,
+        "RAHGARD_PILOT_MIGRATION_0030_SHA256": "d" * 64,
+    }
+    rendered = render_guard_inputs(source, values)
+    assert b"\\getenv " not in rendered
+    assert b"RAHGARD_PILOT_MIGRATION_0030_SHA256" not in rendered
+    for missing in ("RAHGARD_PILOT_MIGRATION_0028_SHA256", "RAHGARD_PILOT_MIGRATION_0029_SHA256",
+                    "RAHGARD_PILOT_MIGRATION_0030_SHA256"):
+        with pytest.raises(ValueError, match="Missing guarded migration input"):
+            render_guard_inputs(source, {key: value for key, value in values.items() if key != missing})
+
+
+def test_0030_rehearsal_and_live_executor_are_bound_to_exact_backup_and_ledger():
+    rehearsal = (ROOT / "scripts/ops/rehearse_rahgard_v2_migrations.py").read_text(encoding="utf-8")
+    checker = (ROOT / "scripts/ops/check_rahgard_v2_ledger.py").read_text(encoding="utf-8")
+    executor = (ROOT / "deploy/staging/upgrade-030-provider-admin-grant.sh").read_text(encoding="utf-8")
+    assert "check_current_0029_snapshot" in rehearsal and "target_numbers = (30,)" in rehearsal
+    assert '"migration_0030_rehearsal": "passed" if current_0029 else None' in rehearsal
+    assert "def check_current_0029_snapshot" in checker
+    for required_gate in (
+        "OFFHOST_COPY_VERIFIED", "EXACT_BACKUP_RESTORED_AND_0030_REHEARSED",
+        "Backup HMAC verification failed", "ALREADY_APPLIED", "no_ddl=true",
+        "ledger_rows=29", "no_volume_change=true", "migration_0030_rehearsal",
+    ):
+        assert required_gate in executor
+    assert "docker compose down -v" not in executor
+    assert "drop database" not in executor.lower()
+
+
 def test_owner_operator_checks_mfa_mount_as_root_but_keeps_operator_identity():
     source = (ROOT / "deploy/staging/server-owner-operator.sh").read_text(encoding="utf-8")
     assert '[[ "$(id -un)" == "$expected_user" ]]' in source

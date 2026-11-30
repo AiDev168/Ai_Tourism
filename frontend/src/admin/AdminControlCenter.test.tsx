@@ -11,13 +11,15 @@ beforeEach(() => { (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT
 afterEach(() => { act(() => root.unmount()); host.remove(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 describe('admin control center capability navigation', () => {
-  it('shows only server-authorized sections and identifies AI administration as local-pilot-only', async () => {
+  it('shows only server-authorized sections and reports management separately from inference', async () => {
     vi.stubGlobal('fetch', vi.fn().mockImplementation((url: string) => String(url).endsWith('/capabilities')
-      ? Promise.resolve(response({ sections: { companies: true, destinations: false, users: false, system: false }, company_capabilities: { organization_review: true, service_review: false, offer_review: false }, catalogue_capabilities: { candidate_review: false, source_review: false, catalogue_publish: false }, ai_admin: { available: false, scope: 'local_pilot_only' }, privileged_writes_available: true }))
-      : Promise.resolve(response({ companies: { organization_count: 2, awaiting_application: 1, awaiting_verification: 1 }, ai_admin: { available: false, scope: 'local_pilot_only' } }))));
+      ? Promise.resolve(response({ sections: { companies: true, destinations: false, users: false, system: false }, company_capabilities: { organization_review: true, service_review: false, offer_review: false }, catalogue_capabilities: { candidate_review: false, source_review: false, catalogue_publish: false }, ai_admin: { authorized: true, available: false, scope: 'server_not_configured', mode: 'server', state: 'configured', model_id: 'existing-server-model' }, privileged_writes_available: true }))
+      : Promise.resolve(response({ companies: { organization_count: 2, awaiting_application: 1, awaiting_verification: 1 }, ai_admin: { authorized: true, available: false, scope: 'server_not_configured', mode: 'server', state: 'configured', model_id: 'existing-server-model' } }))));
     await act(async () => { root.render(<AdminControlCenter locale="en-US" csrfToken="csrf" />); }); await settle();
     expect(host.textContent).toContain('Company governance');
-    expect(host.textContent).toContain('Provider administration is restricted');
+    expect(host.textContent).toContain('Provider management is disabled');
+    expect(host.textContent).toContain('Existing server inference route selected');
+    expect(host.textContent).toContain('existing-server-model');
     expect(host.textContent).not.toContain('Users and access');
     expect(host.querySelector('.admin-control-nav button[aria-current="page"]')?.textContent).toBe('Overview');
   });

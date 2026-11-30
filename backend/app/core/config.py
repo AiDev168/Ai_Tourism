@@ -32,6 +32,10 @@ class Settings(BaseSettings):
     internal_chat_daily_user_limit: int = Field(default=8, ge=1, le=1000)
     internal_chat_daily_global_limit: int = Field(default=100, ge=1, le=100000)
     ai_provider_admin_enabled: bool = False
+    # Provider control-plane availability is independent from the inference
+    # route. None preserves the historical local-pilot behavior only; server
+    # deployments must explicitly opt in to managed inference after validation.
+    ai_provider_managed_chat_enabled: bool | None = None
     ai_provider_vault_dir: Path | None = None
     ai_provider_vault_key_file: Path | None = None
     ai_provider_vault_key_hex: SecretStr | None = None
@@ -182,6 +186,8 @@ class Settings(BaseSettings):
             if (self.platform_admin_mfa_encryption_key_hex is None
                     or self.platform_admin_recovery_pepper is None):
                 raise ValueError("Provider administration requires the shared platform MFA secrets")
+        if self.ai_provider_managed_chat_enabled is True and not self.ai_provider_admin_enabled:
+            raise ValueError("Managed Chat requires provider administration to be configured")
         if self.platform_admin_mfa_encryption_key_hex is not None or self.platform_admin_recovery_pepper is not None:
             key = (self.platform_admin_mfa_encryption_key_hex.get_secret_value()
                    if self.platform_admin_mfa_encryption_key_hex else "")

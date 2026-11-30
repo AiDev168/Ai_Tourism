@@ -394,7 +394,7 @@ def test_assistant_status_reports_configuration_and_budget_without_invocation(mo
         assert result.status_code == 200
         assert result.headers['cache-control'] == 'no-store'
         assert result.json() == {
-            'state': 'configured', 'user_used': 2, 'user_remaining': 6,
+            'state': 'configured', 'inference_mode': 'server', 'user_used': 2, 'user_remaining': 6,
             'user_limit': 8, 'global_used': 11, 'global_remaining': 89,
             'global_limit': 100,
         }

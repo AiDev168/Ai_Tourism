@@ -130,15 +130,23 @@ def test_enabled_fallback_uses_only_explicit_validated_order_after_active_failur
     assert [item["revision_id"] for item in registry.usage] == [active_id, fallback_id]
 
 
-def test_authenticated_assistant_dependency_selects_dynamic_gateway_only_when_enabled(monkeypatch):
+def test_authenticated_assistant_dependency_separates_admin_availability_from_inference_route(monkeypatch):
     configured = object()
     monkeypatch.setattr(assistant, "make_admin_chat_gateway", lambda _settings: configured)
-    settings = SimpleNamespace(ai_provider_admin_enabled=True)
-    assert assistant.get_chat_gateway(settings) is configured
-
     ordinary = object()
     monkeypatch.setattr(assistant, "make_chat_gateway", lambda _settings: ordinary)
+    settings = SimpleNamespace(
+        app_env="staging", ai_provider_admin_enabled=True,
+        ai_provider_managed_chat_enabled=False, internal_chat_enabled=True,
+    )
+    # Provider administration is available while the existing server route
+    # continues serving requests until explicit managed activation.
+    assert assistant.get_chat_gateway(settings) is ordinary
+    settings.ai_provider_managed_chat_enabled = True
+    assert assistant.get_chat_gateway(settings) is configured
+
     settings.ai_provider_admin_enabled = False
+    settings.ai_provider_managed_chat_enabled = False
     assert assistant.get_chat_gateway(settings) is ordinary
 
 

@@ -24,6 +24,7 @@ MIGRATION_026 = ROOT / "engineering/pilot/sql/026_platform_reviewer_mfa.sql"
 MIGRATION_027 = ROOT / "engineering/pilot/sql/027_server_ai_provider_admin.sql"
 MIGRATION_028 = ROOT / "engineering/pilot/sql/028_server_ai_provider_actor_context.sql"
 MIGRATION_029 = ROOT / "engineering/pilot/sql/029_server_operator_owner_bootstrap.sql"
+MIGRATION_030 = ROOT / "engineering/pilot/sql/030_server_operator_provider_admin_grant.sql"
 CAPABILITIES = {
     "organization_review": "partner",
     "service_review": "partner",
@@ -71,6 +72,7 @@ def _verify(conn, marker: str) -> tuple[str, str]:
                       (SELECT sha256 FROM system.schema_migrations WHERE migration_id='0027_server_ai_provider_admin') AS m27,
                       (SELECT sha256 FROM system.schema_migrations WHERE migration_id='0028_server_ai_provider_actor_context') AS m28,
                       (SELECT sha256 FROM system.schema_migrations WHERE migration_id='0029_server_operator_owner_bootstrap') AS m29,
+                      (SELECT sha256 FROM system.schema_migrations WHERE migration_id='0030_server_operator_provider_admin_grant') AS m30,
                       EXISTS(SELECT 1 FROM system.schema_migrations WHERE migration_id IN
                              ('0014_local_owner_login','0015_ai_provider_admin')) AS has_legacy_admin_migrations,
                       (SELECT count(*) FROM system.schema_migrations) AS migration_count,
@@ -82,6 +84,7 @@ def _verify(conn, marker: str) -> tuple[str, str]:
     expected_027 = hashlib.sha256(MIGRATION_027.read_bytes()).hexdigest()
     expected_028 = hashlib.sha256(MIGRATION_028.read_bytes()).hexdigest()
     expected_029 = hashlib.sha256(MIGRATION_029.read_bytes()).hexdigest()
+    expected_030 = hashlib.sha256(MIGRATION_030.read_bytes()).hexdigest()
     if state["database_name"] != DATABASE_NAME:
         raise ProvisioningError("database_name_mismatch")
     if not 170000 <= state["version_num"] < 180000 or state["server_port"] == 55433:
@@ -100,10 +103,12 @@ def _verify(conn, marker: str) -> tuple[str, str]:
         raise ProvisioningError("migration_checksum_mismatch")
     if (state["m29"] or "").strip() != expected_029:
         raise ProvisioningError("migration_checksum_mismatch")
+    if (state["m30"] or "").strip() != expected_030:
+        raise ProvisioningError("migration_checksum_mismatch")
     if state["has_legacy_admin_migrations"]:
         raise ProvisioningError("unsupported_legacy_admin_migrations")
-    if (state["migration_count"] != 28
-            or state["latest_migration"] != "0029_server_operator_owner_bootstrap"):
+    if (state["migration_count"] != 29
+            or state["latest_migration"] != "0030_server_operator_provider_admin_grant"):
         raise ProvisioningError("migration_ledger_mismatch")
     return str(state["database_name"]), str(state["database_role"])
 

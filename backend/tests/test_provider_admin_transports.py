@@ -15,8 +15,8 @@ from app.modules.provider_admin.providers import (
     ProviderCapabilityUnsupported,
     ProviderConfigurationError,
     ProviderTransportError,
-    _PinnedGapGptBackend,
-    _resolve_public_gapgpt_addresses,
+    _PinnedProviderBackend,
+    _resolve_approved_public_addresses,
     validate_chat_config,
 )
 
@@ -62,6 +62,14 @@ def test_gapgpt_requires_exact_service_endpoint_and_key():
         )
         == "https://api.gapgpt.app/v1"
     )
+
+
+def test_hinaa_requires_exact_https_service_endpoint_and_key():
+    with pytest.raises(ProviderConfigurationError):
+        validate_chat_config(config("openai_compatible", "https://llm.hinaa.ir/v1", "model"))
+    assert validate_chat_config(
+        config("openai_compatible", "https://llm.hinaa.ir/v1", "model", "secret")
+    ) == "https://llm.hinaa.ir/v1"
 
 
 def test_model_discovery_and_non_billable_connection_test_uses_real_wire_shape():
@@ -563,7 +571,8 @@ def test_missing_reranking_endpoint_is_unsupported_not_green():
     assert paths == ["/v1/models", "/v1/rerank"]
 
 
-def test_remote_resolution_rejects_private_and_pins_public_address(monkeypatch):
+@pytest.mark.parametrize("host", ["api.gapgpt.app", "llm.hinaa.ir"])
+def test_remote_resolution_rejects_private_and_pins_approved_provider_address(monkeypatch, host):
     import httpcore
     import app.modules.provider_admin.providers as providers
 
@@ -572,10 +581,10 @@ def test_remote_resolution_rejects_private_and_pins_public_address(monkeypatch):
         "getaddrinfo",
         lambda *_args, **_kwargs: [(0, 0, 0, "", ("8.8.8.8", 443))],
     )
-    assert _resolve_public_gapgpt_addresses("api.gapgpt.app") == ("8.8.8.8",)
-    pinned = _PinnedGapGptBackend(("8.8.8.8",))
-    assert pinned.pinned_host("api.gapgpt.app", 443) == "8.8.8.8"
-    assert pinned.pinned_host("api.gapgpt.app", 80) == "api.gapgpt.app"
+    assert _resolve_approved_public_addresses(host) == ("8.8.8.8",)
+    pinned = _PinnedProviderBackend(host, ("8.8.8.8",))
+    assert pinned.pinned_host(host, 443) == "8.8.8.8"
+    assert pinned.pinned_host(host, 80) == host
     connected = {}
 
     async def fake_connect(
@@ -585,7 +594,7 @@ def test_remote_resolution_rejects_private_and_pins_public_address(monkeypatch):
         return object()
 
     monkeypatch.setattr(httpcore.AnyIOBackend, "connect_tcp", fake_connect)
-    asyncio.run(pinned.connect_tcp("api.gapgpt.app", 443))
+    asyncio.run(pinned.connect_tcp(host, 443))
     assert connected == {"host": "8.8.8.8", "port": 443}
 
     monkeypatch.setattr(
@@ -594,4 +603,12 @@ def test_remote_resolution_rejects_private_and_pins_public_address(monkeypatch):
         lambda *_args, **_kwargs: [(0, 0, 0, "", ("127.0.0.1", 443))],
     )
     with pytest.raises(ProviderConfigurationError):
-        _resolve_public_gapgpt_addresses("api.gapgpt.app")
+        _resolve_approved_public_addresses(host)
+
+
+def test_remote_resolution_rejects_unapproved_host_before_dns(monkeypatch):
+    import app.modules.provider_admin.providers as providers
+
+    monkeypatch.setattr(providers.socket, "getaddrinfo", lambda *_a, **_k: pytest.fail("DNS must not run"))
+    with pytest.raises(ProviderConfigurationError):
+        _resolve_approved_public_addresses("internal.example")

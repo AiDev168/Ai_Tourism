@@ -6,6 +6,7 @@ services:
   api:
     environment:
       AI_PROVIDER_ADMIN_ENABLED: ${RAHGARD_PROVIDER_ADMIN_ENABLED:-false}
+      AI_PROVIDER_MANAGED_CHAT_ENABLED: ${RAHGARD_PROVIDER_MANAGED_CHAT_ENABLED:-false}
       AI_PROVIDER_VAULT_DIR: /var/lib/rahgard/provider-vault
       AI_PROVIDER_VAULT_KEY_FILE: /run/rahgard-provider-keyring/ai_provider_vault_keyring.json
     # Requires compose.platform-admin-mfa.yaml, which mounts the private

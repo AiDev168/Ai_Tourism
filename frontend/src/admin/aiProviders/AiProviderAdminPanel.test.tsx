@@ -138,7 +138,7 @@ describe('AI provider admin panel', () => {
     expect(capabilityToggles.slice(1).every(toggle => toggle.disabled)).toBe(true);
   });
 
-  it('does not guess the GapGPT endpoint or run a provider call when selecting the provider type', async () => {
+  it('offers only approved provider endpoints and does not call a provider when selected', async () => {
     const fetchMock = vi.fn().mockImplementation((url: string) => {
       if (url.endsWith('/me')) return Promise.resolve(json({ admin: true, mfa_enrolled: true, step_up_expires_at: '2099-01-01T00:00:00Z', provisioned: true }));
       if (url.endsWith('/profiles')) return Promise.resolve(json({ profiles: [] }));
@@ -151,8 +151,9 @@ describe('AI provider admin panel', () => {
     await act(async () => { root.render(<AiProviderAdminPanel locale="en-US" csrfToken="csrf" />); }); await settle();
     await act(async () => { host.querySelector<HTMLButtonElement>('.provider-admin-heading button')?.click(); });
     const selects = host.querySelectorAll<HTMLSelectElement>('.provider-admin-form select');
-    await act(async () => { selects[0]!.value = 'openai_compatible'; selects[0]!.dispatchEvent(new Event('change', { bubbles: true })); });
-    expect((host.querySelector('input[type="url"]') as HTMLInputElement).value).toBe('');
+    expect([...selects[0]!.options].map(option => option.value)).toEqual(['hinaa_server', 'gapgpt', 'lm_studio']);
+    await act(async () => { selects[0]!.value = 'hinaa_server'; selects[0]!.dispatchEvent(new Event('change', { bubbles: true })); });
+    expect((host.querySelector('input[type="url"]') as HTMLInputElement).value).toBe('https://llm.hinaa.ir/v1');
     expect(host.textContent).toContain('Save the profile first');
     expect(fetchMock.mock.calls.some(call => String(call[0]).endsWith('/test'))).toBe(false);
   });
