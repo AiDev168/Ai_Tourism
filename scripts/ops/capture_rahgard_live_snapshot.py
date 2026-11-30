@@ -52,7 +52,7 @@ counts_sql="SELECT json_build_object('users',(SELECT count(*) FROM identity.user
 counts=json.loads(psql(counts_sql))
 size=int(psql('SELECT pg_database_size(current_database())'))
 require(size>0,'DATABASE_SIZE')
-result={'captured_from':'read-only VPS inspection','vps':{'release_commit':release,'api_image':api_image,'web_image':web_image,'database':{'name':db_name,'volume':volume[0]['Name'],'marker_matches_protected_host_state':True,'postgresql':psql("SELECT (current_setting('server_version_num')::int/10000)::text||'.'||((current_setting('server_version_num')::int%10000)/100)::text"),'migration_ledger':rows,'aggregate_counts':counts,'database_bytes':size}}}
+result={'captured_from':'read-only VPS inspection','vps':{'release_commit':release,'api_image':api_image,'web_image':web_image,'database':{'name':db_name,'volume':volume[0]['Name'],'marker_matches_protected_host_state':True,'postgresql':psql("SELECT current_setting('server_version')"),'migration_ledger':rows,'aggregate_counts':counts,'database_bytes':size}}}
 print(json.dumps(result,separators=(',',':'),sort_keys=True))
 '''
 

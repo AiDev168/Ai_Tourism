@@ -215,12 +215,26 @@ def main() -> int:
     parser.add_argument("backup_dir", type=Path)
     parser.add_argument("key_dir", type=Path)
     parser.add_argument("--snapshot", type=Path, default=SNAPSHOT)
+    parser.add_argument("--live-snapshot", action="store_true",
+                        help="Capture a sanitized current 0023/0028 VPS identity snapshot before backup")
     args = parser.parse_args()
     try:
         if not re.fullmatch(r"[0-9a-f]{40}", args.source_sha):
             raise ValueError("Invalid source SHA")
-        manifest = json.loads(args.snapshot.read_text(encoding="utf-8"))
-        print(json.dumps(capture(manifest, args.source_sha, args.backup_dir, args.key_dir), sort_keys=True))
+        backup_dir, key_dir = _private_paths(args.backup_dir, args.key_dir)
+        if args.live_snapshot:
+            if args.snapshot != SNAPSHOT:
+                raise ValueError("Choose either the fixed snapshot or --live-snapshot, not both")
+            result = subprocess.run(
+                [sys.executable, str(ROOT / "scripts/ops/capture_rahgard_live_snapshot.py")],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=90,
+            )
+            manifest = json.loads(result.stdout)
+            snapshot_name = f"sanitized-vps-snapshot-{datetime.now(UTC):%Y%m%dT%H%M%SZ}-{secrets.token_hex(4)}.json"
+            _save_private(backup_dir / snapshot_name, json.dumps(manifest, sort_keys=True, indent=2).encode("utf-8"))
+        else:
+            manifest = json.loads(args.snapshot.read_text(encoding="utf-8"))
+        print(json.dumps(capture(manifest, args.source_sha, backup_dir, key_dir), sort_keys=True))
         return 0
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         print(f"BLOCKED: {type(exc).__name__}: {exc}", file=sys.stderr)
