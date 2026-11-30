@@ -99,3 +99,51 @@ def test_key_version_cannot_be_pruned_while_ciphertexts_reference_it(tmp_path):
     vault.put(b"still-encrypted-with-v1")
     with pytest.raises(VaultUnavailable):
         vault.prune_key("key-v1")
+
+
+def test_keyring_initialization_is_one_time_and_never_overwrites(tmp_path):
+    from argparse import Namespace
+
+    from scripts.manage_provider_vault import run
+
+    directory = tmp_path / "vault"
+    directory.mkdir(mode=0o700)
+    key_file = tmp_path / "provider-keyring" / "ai_provider_vault_keyring.json"
+    key_file.parent.mkdir(mode=0o700)
+    if os.name != "nt":
+        directory.chmod(0o700)
+        key_file.parent.chmod(0o700)
+    args = Namespace(action="initialize", vault_dir=directory, key_file=key_file)
+
+    result = run(args)
+
+    assert result == "INITIALIZED keyring_created=true key_material_logged=false"
+    parsed = json.loads(key_file.read_text(encoding="utf-8"))
+    key_id = parsed["active_key_id"]
+    assert parsed["format_version"] == 1
+    assert list(parsed["keys"]) == [key_id]
+    assert len(parsed["keys"][key_id]) == 64
+    assert set(parsed["keys"][key_id]) <= set("0123456789abcdef")
+    if os.name != "nt":
+        assert key_file.stat().st_mode & 0o777 == 0o400
+    with pytest.raises(VaultUnavailable):
+        run(args)
+    assert json.loads(key_file.read_text(encoding="utf-8")) == parsed
+
+
+def test_keyring_initialization_refuses_nonempty_vault(tmp_path):
+    from argparse import Namespace
+
+    from scripts.manage_provider_vault import run
+
+    directory = tmp_path / "vault"
+    directory.mkdir(mode=0o700)
+    (directory / "existing.agcm").write_bytes(b"existing ciphertext")
+    key_file = tmp_path / "provider-keyring" / "ai_provider_vault_keyring.json"
+    key_file.parent.mkdir(mode=0o700)
+    if os.name != "nt":
+        directory.chmod(0o700)
+        key_file.parent.chmod(0o700)
+    with pytest.raises(VaultUnavailable):
+        run(Namespace(action="initialize", vault_dir=directory, key_file=key_file))
+    assert not key_file.exists()
