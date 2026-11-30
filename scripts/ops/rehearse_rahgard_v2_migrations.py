@@ -100,8 +100,18 @@ def decrypt(args: argparse.Namespace) -> tuple[bytes, str]:
     path = args.backup.resolve(strict=True)
     encrypted = path.read_bytes()
     digest = hashlib.sha256(encrypted).hexdigest()
-    if path.with_name(path.name + ".sha256").read_text("ascii").split() != [digest, path.name]:
+    checksum_tokens = path.with_name(path.name + ".sha256").read_text("ascii").split()
+    if len(checksum_tokens) != 2 or checksum_tokens[0] != digest:
         raise ValueError("Encrypted archive checksum mismatch")
+    # backup.sh runs sha256sum against an absolute output path, so production
+    # sidecars contain that absolute path. Other verified transfers may carry
+    # the basename. Accept only these two exact references to the requested
+    # archive; never let a sidecar redirect verification to another file.
+    sidecar_path = Path(checksum_tokens[1])
+    if checksum_tokens[1] != path.name and (
+        not sidecar_path.is_absolute() or sidecar_path.resolve() != path
+    ):
+        raise ValueError("Encrypted archive checksum path mismatch")
     key_root = args.key_dir.resolve(strict=True)
     key = (key_root / (path.name + ".hmac-key")).read_bytes()
     if len(key) != 32:

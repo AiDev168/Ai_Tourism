@@ -43,6 +43,7 @@ trap cleanup EXIT
 # credentials, generated artifacts, or untracked files can enter the context.
 git -C "$source_dir" archive --format=tar "$release_sha" > "$work_dir/source.tar"
 source_archive_sha="$(sha256sum "$work_dir/source.tar" | awk '{print $1}')"
+cp -- "$work_dir/source.tar" "$output_dir/source.tar"
 source_tree="$work_dir/source"
 mkdir "$source_tree"
 tar -xf "$work_dir/source.tar" -C "$source_tree"
@@ -98,9 +99,9 @@ python3 "$(dirname "$0")/verify_rahgard_release_image_bundle.py" verify \
 
 (
   cd "$output_dir"
-  sha256sum rahgard-images-linux-amd64.tar release-manifest.json > SHA256SUMS.txt
+  sha256sum source.tar rahgard-images-linux-amd64.tar release-manifest.json > SHA256SUMS.txt
   sha256sum --check SHA256SUMS.txt
 )
-chmod 0444 "$output_dir/rahgard-images-linux-amd64.tar" \
+chmod 0444 "$output_dir/source.tar" "$output_dir/rahgard-images-linux-amd64.tar" \
   "$output_dir/release-manifest.json" "$output_dir/SHA256SUMS.txt"
 echo "BUILD_ARTIFACT_READY source=$release_sha platform=linux/amd64 artifact_dir=$output_dir"

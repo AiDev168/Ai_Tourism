@@ -195,6 +195,27 @@ def test_current_backup_decryption_authenticates_and_verifies_custom_archive(tmp
     assert digest == hashlib.sha256(archive.read_bytes()).hexdigest()
 
 
+def test_current_backup_accepts_exact_absolute_sha256sum_sidecar_path(tmp_path):
+    archive, key_dir = _write_encrypted_test_archive(tmp_path)
+    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    archive.with_name(archive.name + ".sha256").write_text(
+        f"{digest}  {archive.resolve()}\n", encoding="ascii"
+    )
+    plain, observed = decrypt(SimpleNamespace(backup=archive, key_dir=key_dir))
+    assert plain == b"PGDMP-test-archive"
+    assert observed == digest
+
+
+def test_current_backup_rejects_absolute_sha256sum_sidecar_for_other_path(tmp_path):
+    archive, key_dir = _write_encrypted_test_archive(tmp_path)
+    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    archive.with_name(archive.name + ".sha256").write_text(
+        f"{digest}  {archive.parent / 'other.dump.enc'}\n", encoding="ascii"
+    )
+    with pytest.raises(ValueError, match="checksum path mismatch"):
+        decrypt(SimpleNamespace(backup=archive, key_dir=key_dir))
+
+
 def test_current_backup_rejects_corrupt_checksum_before_decryption(tmp_path):
     archive, key_dir = _write_encrypted_test_archive(tmp_path)
     archive.write_bytes(archive.read_bytes()[:-1] + bytes([archive.read_bytes()[-1] ^ 1]))
