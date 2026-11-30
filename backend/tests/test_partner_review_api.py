@@ -19,6 +19,7 @@ class _Cursor:
         self.params = None
         self.service_insert_params = None
         self.audit_items = []
+        self.organizations = []
 
     def execute(self, query, params=()):
         self.statements.append(" ".join(query.split()))
@@ -32,6 +33,8 @@ class _Cursor:
             self.row = self.case
         elif "WITH latest_case AS" in query:
             self.row = []
+        elif "FROM partner.organizations o" in query and "LEFT JOIN LATERAL" in query:
+            self.row = self.organizations
         elif "FROM partner.review_events" in query:
             self.row = self.audit_items
         else:
@@ -101,6 +104,41 @@ def test_company_user_cannot_open_reviewer_queue_or_read_cases(monkeypatch):
         assert response.status_code == 403
         assert response.json() == {"error": {"code": "request_rejected"}}
         assert not any("verification_cases" in query for query in cursor.statements)
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_company_user_cannot_read_organization_directory(monkeypatch):
+    cursor = _Cursor(capability=False)
+    client, _ = _client(monkeypatch, cursor)
+    try:
+        response = client.get("/api/v1/partners/platform/organizations")
+        assert response.status_code == 403
+        assert not any("LEFT JOIN LATERAL" in query for query in cursor.statements)
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_reviewer_directory_includes_draft_without_inventing_evidence(monkeypatch):
+    cursor = _Cursor(capability=True)
+    cursor.organizations = [{
+        "organization_id": UUID(int=31), "legal_name": "Draft Company LLC",
+        "display_name": "Draft Company", "registration_country": "IR",
+        "application_status": "draft", "verification_status": "pending",
+        "participation_status": "inactive", "case_id": None, "case_status": None,
+        "evidence_refs": [], "submitted_at": None,
+    }]
+    client, _ = _client(monkeypatch, cursor)
+    try:
+        response = client.get("/api/v1/partners/platform/organizations")
+        assert response.status_code == 200
+        item = response.json()["items"][0]
+        assert item["display_name"] == "Draft Company"
+        assert item["application_status"] == "draft"
+        assert item["case_id"] is None
+        assert item["evidence_refs"] == []
+        assert "LEFT JOIN LATERAL" in next(query for query in cursor.statements if "LEFT JOIN LATERAL" in query)
+        assert "LIMIT 100" in next(query for query in cursor.statements if "LEFT JOIN LATERAL" in query)
     finally:
         app.dependency_overrides.clear()
 

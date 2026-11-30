@@ -61,4 +61,21 @@ describe('catalogue archive upload', () => {
     expect(init.body).toBe(archive);
     expect(host.querySelector('[role="alert"]')).toBeNull();
   });
+
+  it('opens verified source references from the document/source section safely', async () => {
+    const fetchMock = vi.fn().mockImplementation((url: string) => Promise.resolve(
+      String(url).endsWith('/sources/verified')
+        ? response({ items: [{ source_id: 5, source_name: 'Official source', source_type: 'official', url: 'https://example.org/page', publisher: 'Publisher', page_title: 'Page' }] })
+        : response({ items: [] }),
+    ));
+    vi.stubGlobal('fetch', fetchMock);
+    await act(async () => { root.render(<CatalogueReviewPanel locale="en-US" csrfToken="csrf-test" />); });
+    await settle();
+    const sourcesTab = [...host.querySelectorAll<HTMLButtonElement>('button')].find(button => button.textContent === 'Sources')!;
+    await act(async () => { sourcesTab.click(); });
+    const link = host.querySelector<HTMLAnchorElement>('a[href="https://example.org/page"]');
+    expect(link?.target).toBe('_blank');
+    expect(link?.rel).toContain('noopener');
+    expect(host.textContent).toContain('Official source');
+  });
 });

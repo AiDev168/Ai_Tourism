@@ -41,6 +41,36 @@ describe('shared company review queue', () => {
     expect([...host.querySelectorAll('button')].some(button => button.textContent === 'Verify evidence')).toBe(false);
   });
 
+  it('opens counted draft organizations and explains that no review evidence exists yet', async () => {
+    const draft = {
+      organization_id: 'org-draft', legal_name: 'Draft Company LLC', display_name: 'Draft Company',
+      registration_country: 'IR', application_status: 'draft', verification_status: 'pending',
+      participation_status: 'inactive', case_id: null, case_status: null, evidence_refs: [], submitted_at: null,
+    };
+    vi.stubGlobal('fetch', vi.fn().mockImplementation((url: string) => Promise.resolve(
+      response(String(url).endsWith('/platform/organizations') ? { items: [draft] } : { items: [] }),
+    )));
+    await act(async () => { root.render(<CompanyReviewQueue locale="en-US" csrfToken="csrf" />); }); await settle();
+    expect(host.textContent).toContain('Draft Company');
+    const open = [...host.querySelectorAll('button')].find(button => button.textContent?.includes('Open company record'))!;
+    await act(async () => { open.click(); }); await settle();
+    expect(host.textContent).toContain('This organization has not submitted a review case');
+    expect(host.textContent).not.toContain('Open evidence link');
+  });
+
+  it('opens only safe HTTPS evidence references and never activates unsafe schemes', async () => {
+    const item = { case_id: 'case-safe', organization_id: 'org-safe', case_status: 'submitted', evidence_refs: ['https://example.org/evidence', 'javascript:alert(1)', 'https://user:pass@example.org/private'], legal_name: 'Example LLC', display_name: 'Example', registration_country: 'IR', application_status: 'submitted', verification_status: 'pending', participation_status: 'inactive' };
+    vi.stubGlobal('fetch', vi.fn().mockImplementation((url: string) => Promise.resolve(
+      response(String(url).endsWith('/platform/organizations') ? { items: [] } : { items: [item] }),
+    )));
+    await act(async () => { root.render(<CompanyReviewQueue locale="en-US" csrfToken="csrf" />); }); await settle();
+    const evidence = host.querySelector<HTMLAnchorElement>('a[href="https://example.org/evidence"]');
+    expect(evidence?.target).toBe('_blank');
+    expect(evidence?.rel).toContain('noopener');
+    expect(host.querySelector('a[href^="javascript:"]')).toBeNull();
+    expect(host.querySelector('a[href*="user:pass"]')).toBeNull();
+  });
+
   it('loads capability-protected audit history without exposing reviewer identifiers', async () => {
     const event = { display_name: 'Reviewed Company', entity_type: 'verification_case', decision: 'approve', reason: 'Evidence was reviewed independently.', policy_version: 'partner-verification-v1', occurred_at: '2026-11-24T12:00:00Z' };
     const fetchMock = vi.fn().mockImplementation((url: string) => Promise.resolve(response(String(url).includes('/review-events') ? { items: [event] } : { items: [] })));

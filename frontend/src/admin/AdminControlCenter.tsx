@@ -74,7 +74,9 @@ export function AdminControlCenter({ locale, csrfToken, onSessionExpired }: { lo
     ['system', t.system, !!capabilities?.sections.system],
     ['providers', t.provider, !!capabilities?.sections.ai_providers],
   ];
-  const metric = (label: string, value: string | number | null | undefined) => <article className="admin-metric" key={label}><span>{label}</span><strong>{value ?? '—'}</strong></article>;
+  const metric = (label: string, value: string | number | null | undefined, onClick?: () => void) => onClick
+    ? <button type="button" className="admin-metric admin-metric-button" key={label} onClick={onClick} aria-label={`${label}: ${value ?? '—'}`}><span>{label}</span><strong>{value ?? '—'}</strong></button>
+    : <article className="admin-metric" key={label}><span>{label}</span><strong>{value ?? '—'}</strong></article>;
 
   if (state === 'loading') return <main className="admin-control" dir={locale === 'en-US' ? 'ltr' : 'rtl'}><p role="status">{t.loading}</p></main>;
   if (state === 'expired') return <main className="admin-control" dir={locale === 'en-US' ? 'ltr' : 'rtl'}><h1>{t.title}</h1><p role="alert">{t.expired}</p><button type="button" className="secondary" onClick={() => onSessionExpired?.()}>{t.reauthenticate}</button></main>;
@@ -102,7 +104,7 @@ export function AdminControlCenter({ locale, csrfToken, onSessionExpired }: { lo
       </ul><p>{t.noCapability}</p></section>
     </>}
     {section === 'companies' && capabilities.sections.companies && <section className="admin-control-section"><h2>{t.companies}</h2><p>{t.companyHint}</p>
-      <div className="admin-metrics">{metric(t.organizations, overview.companies?.organization_count)}{metric(t.awaitingApplication, overview.companies?.awaiting_application)}{metric(t.awaitingVerification, overview.companies?.awaiting_verification)}{metric(t.eligible, overview.companies?.share_eligible_count)}</div>
+      <div className="admin-metrics">{metric(t.organizations, overview.companies?.organization_count, () => { const directory = document.getElementById('admin-company-directory'); directory?.scrollIntoView({ behavior: 'smooth', block: 'start' }); directory?.focus({ preventScroll: true }); })}{metric(t.awaitingApplication, overview.companies?.awaiting_application)}{metric(t.awaitingVerification, overview.companies?.awaiting_verification)}{metric(t.eligible, overview.companies?.share_eligible_count)}</div>
       {capabilities.company_capabilities.organization_review ? <CompanyReviewQueue locale={locale} csrfToken={csrfToken} allowDecisions={capabilities.privileged_writes_available === true} /> : <p>{t.noCapability}</p>}
     </section>}
     {section === 'destinations' && capabilities.sections.destinations && <section className="admin-control-section"><h2>{t.destinations}</h2><p>{t.destinationsCount}: {overview.destinations?.published_count ?? '—'}</p><CatalogueReviewPanel locale={locale} csrfToken={csrfToken} readOnly={capabilities.privileged_writes_available !== true} /></section>}

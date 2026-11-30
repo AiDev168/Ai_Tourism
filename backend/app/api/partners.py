@@ -701,6 +701,46 @@ def organization_review_queue(
         _db_error(exc)
 
 
+@router.get("/platform/organizations")
+def platform_organization_directory(
+    user: Annotated[AuthenticatedUser, Depends(authenticated_user)],
+    settings: Annotated[Settings, Depends(get_settings)],
+):
+    """Return the reviewer's organization directory, including unsubmitted drafts.
+
+    Drafts intentionally do not enter the evidence review queue. Listing them
+    separately makes aggregate organization counts navigable without implying
+    that a verification case or documents exist.
+    """
+    try:
+        with _connection(settings) as conn, conn.cursor() as cur:
+            cur.execute("SELECT set_config('app.actor_id',%s,true)", (str(user.user_id),))
+            _require_platform_capability(cur, user, "organization_review")
+            cur.execute(
+                """SELECT o.organization_id,o.legal_name,o.display_name,
+                          o.registration_country,o.application_status,
+                          o.verification_status,o.participation_status,
+                          c.case_id,c.status AS case_status,
+                          COALESCE(c.evidence_refs,'[]'::jsonb) AS evidence_refs,
+                          c.submitted_at
+                   FROM partner.organizations o
+                   LEFT JOIN LATERAL (
+                       SELECT case_id,status,evidence_refs,submitted_at
+                       FROM partner.verification_cases
+                       WHERE organization_id=o.organization_id
+                       ORDER BY submitted_at DESC NULLS LAST,created_at DESC,case_id DESC
+                       LIMIT 1
+                   ) c ON true
+                   ORDER BY o.created_at DESC,o.organization_id
+                   LIMIT 100"""
+            )
+            return {"items": cur.fetchall()}
+    except HTTPException:
+        raise
+    except psycopg.Error as exc:
+        _db_error(exc)
+
+
 @router.get("/platform/review-events")
 def platform_review_events(
     user: Annotated[AuthenticatedUser, Depends(authenticated_user)],
