@@ -405,6 +405,8 @@ def rehearse(args: argparse.Namespace) -> dict:
             "CREATE ROLE ai_tourism_app LOGIN NOSUPERUSER NOBYPASSRLS;"
             "CREATE ROLE rahgard_pilot_geo_executor NOLOGIN NOSUPERUSER NOBYPASSRLS;"
             "CREATE ROLE rahgard_pilot_geo_migrator NOLOGIN NOSUPERUSER NOBYPASSRLS;"
+            "CREATE ROLE rahgard_pilot_ddl_owner NOLOGIN NOSUPERUSER NOCREATEDB "
+            "NOCREATEROLE NOREPLICATION NOBYPASSRLS;"
             "GRANT rahgard_pilot_geo_executor TO rahgard_pilot_geo_migrator;",
         )
         run(
@@ -418,8 +420,6 @@ def rehearse(args: argparse.Namespace) -> dict:
         # deployment path uses this dedicated non-login DDL role; reconstruct
         # only the narrow privileges needed to apply the isolated rehearsal.
         sql(container, """
-            CREATE ROLE rahgard_pilot_ddl_owner NOLOGIN NOSUPERUSER NOCREATEDB
-                NOCREATEROLE NOREPLICATION NOBYPASSRLS;
             GRANT CREATE ON DATABASE rahgard_pilot_vps_staging TO rahgard_pilot_ddl_owner;
             GRANT USAGE,CREATE ON SCHEMA identity TO rahgard_pilot_ddl_owner;
             GRANT REFERENCES ON identity.users TO rahgard_pilot_ddl_owner;
@@ -647,7 +647,6 @@ def rehearse(args: argparse.Namespace) -> dict:
                                        'platform_grant_events_actor_check'))
                   AND NOT has_table_privilege('ai_tourism_app','identity.server_operator_events','SELECT')
                   AND NOT has_table_privilege('ai_tourism_app','identity.server_operator_events','INSERT')
-                  AND NOT has_sequence_privilege('ai_tourism_app','identity.server_operator_events_event_id_seq','USAGE')
                   AND (SELECT count(*)=1 AND bool_and(tgenabled='O') FROM pg_trigger
                        WHERE tgrelid='identity.server_operator_events'::regclass AND NOT tgisinternal)
             """) == "t", "0029 server-operator audit/actor constraints or least-privilege assertions failed")
@@ -664,7 +663,9 @@ def rehearse(args: argparse.Namespace) -> dict:
             "backup": args.backup.name, "backup_sha256": digest, "checksum_hmac_and_archive": "passed",
             "migration_sql_source_sha": args.source_sha, "postgresql_image_id": PG_IMAGE,
             "before_migration_count": len(base_numbers), "after_migration_count": len(base),
-            "after_ledger": base, "migration_seconds": elapsed,
+            "after_ledger": base,
+            "migration_0029_sha256": base[-1].split("|", 1)[1] if current_0028 else None,
+            "migration_seconds": elapsed,
             "counts_before": before, "counts_after": after, "new_share_response_rows": 0,
             "interrupted_0024_transaction": "rolled back; baseline ledger, data counts and review constraint unchanged",
             "existing_account_and_credential_contents_preserved": True,

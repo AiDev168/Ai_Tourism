@@ -108,12 +108,21 @@ trap 'rm -rf -- "$tmp"' EXIT
 openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -pass file:"$root/secrets/backup_encryption_passphrase" \
   -in "$backup" -out "$tmp/database.dump" 2>/dev/null || { echo 'Backup decryptability check failed.' >&2; exit 2; }
 docker exec -i "$db_id" pg_restore --list < "$tmp/database.dump" >/dev/null || { echo 'Backup is not a readable PostgreSQL archive.' >&2; exit 2; }
+target_sql="$target_dir/engineering/pilot/sql/029_server_operator_owner_bootstrap.sql"
+migration_28="$target_dir/engineering/pilot/sql/028_server_ai_provider_actor_context.sql"
+[[ -f "$target_sql" && ! -L "$target_sql" && -f "$migration_28" && ! -L "$migration_28" ]] || {
+  echo 'Exact migration SQL is missing from the immutable target release.' >&2; exit 2;
+}
+hash_28=$(sha256sum "$migration_28" | cut -d' ' -f1)
+hash_29=$(sha256sum "$target_sql" | cut -d' ' -f1)
 [[ -f "$rehearsal" && ! -L "$rehearsal" ]] || { echo 'Exact-backup rehearsal evidence is missing.' >&2; exit 2; }
-python3 - "$rehearsal" "$target_sha" "$backup_sha" <<'PY'
+python3 - "$rehearsal" "$backup_sha" "$hash_29" <<'PY'
 import json, re, sys
-path, source_sha, backup_sha = sys.argv[1:]
+path, backup_sha, migration_sha = sys.argv[1:]
 e=json.load(open(path,encoding="utf-8"))
-if (e.get("source_sha") != source_sha or e.get("backup_sha256") != backup_sha
+if (not re.fullmatch(r"[0-9a-f]{40}", e.get("migration_sql_source_sha", ""))
+    or e.get("migration_0029_sha256") != migration_sha
+    or e.get("backup_sha256") != backup_sha
     or e.get("backup_hmac_decrypt_archive") != "passed"
     or e.get("data_counts_preserved") is not True
     or e.get("restore_isolated_networkless") is not True
@@ -127,13 +136,6 @@ for row in rows:
         raise SystemExit("Rehearsal ledger row malformed.")
 PY
 
-target_sql="$target_dir/engineering/pilot/sql/029_server_operator_owner_bootstrap.sql"
-migration_28="$target_dir/engineering/pilot/sql/028_server_ai_provider_actor_context.sql"
-[[ -f "$target_sql" && ! -L "$target_sql" && -f "$migration_28" && ! -L "$migration_28" ]] || {
-  echo 'Exact migration SQL is missing from the immutable target release.' >&2; exit 2;
-}
-hash_28=$(sha256sum "$migration_28" | cut -d' ' -f1)
-hash_29=$(sha256sum "$target_sql" | cut -d' ' -f1)
 ledger=$(docker exec "$db_id" psql -XqAt -v ON_ERROR_STOP=1 -U "$db_owner" -d "$database" -c \
   "SELECT count(*)||'|'||(SELECT max(migration_id) FROM system.schema_migrations)||'|'||(SELECT rtrim(sha256) FROM system.schema_migrations WHERE migration_id='0028_server_ai_provider_actor_context')||'|'||(SELECT count(*) FROM system.schema_migrations WHERE migration_id='0029_server_operator_owner_bootstrap')")
 [[ "$ledger" == "27|0028_server_ai_provider_actor_context|$hash_28|0" ]] || {

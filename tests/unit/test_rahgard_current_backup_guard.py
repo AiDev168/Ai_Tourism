@@ -25,6 +25,7 @@ from rehearse_rahgard_v2_migrations import (  # noqa: E402
     decrypt,
     render_guard_inputs,
 )
+from transfer_rahgard_host_backup import validate_bundle  # noqa: E402
 
 
 SNAPSHOT = ROOT / "docs/operations/evidence/issue27/R3-live-snapshot-2026-11-25.json"
@@ -121,6 +122,26 @@ def test_backup_stream_is_bound_to_exact_topology_and_read_only_snapshot():
     assert "pg_dump" in REMOTE and "system.schema_migrations" in REMOTE
     assert "rahgard-pilot-db" not in REMOTE
     assert MAX_ENCRYPTED_BYTES == 1024 * 1024 * 1024
+
+
+def test_host_backup_transfer_requires_matching_sha_hmac_and_recovery_material():
+    name = "rahgard-20261130T000000Z-test.dump.enc"
+    archive = b"Salted__" + b"x" * 64
+    key = secrets.token_bytes(32)
+    digest = hashlib.sha256(archive).hexdigest()
+    mac = hmac.digest(key, archive, "sha256").hex()
+    result = validate_bundle(name, archive, f"{digest}  {name}\n".encode(),
+                             f"{mac}  {name}\n".encode(), key, b"protected-passphrase\n")
+    assert result == (digest, mac)
+    with pytest.raises(ValueError, match="SHA-256"):
+        validate_bundle(name, archive, f"{'0' * 64}  {name}\n".encode(),
+                        f"{mac}  {name}\n".encode(), key, b"protected-passphrase\n")
+    with pytest.raises(ValueError, match="HMAC"):
+        validate_bundle(name, archive, f"{digest}  {name}\n".encode(),
+                        f"{'0' * 64}  {name}\n".encode(), key, b"protected-passphrase\n")
+    with pytest.raises(ValueError, match="recovery material"):
+        validate_bundle(name, archive, f"{digest}  {name}\n".encode(),
+                        f"{mac}  {name}\n".encode(), key, b"")
 
 
 def test_backup_dirs_must_be_private_separate_and_outside_checkout(tmp_path):
@@ -274,6 +295,24 @@ def test_live_024_028_executor_is_fail_closed_and_never_reinitializes_database()
     assert 'source "$release_dir/deploy/staging/compose-runtime.sh"' in source
     assert "CASE WHEN (SELECT rolsuper FROM pg_roles WHERE rolname=current_user) THEN 't' ELSE 'f' END" in source
     assert source.count('docker exec -i "$db_id" psql -Xq -v ON_ERROR_STOP=1') >= 4
+
+
+def test_0029_restore_rehearsal_creates_existing_ddl_owner_before_pg_restore():
+    source = (ROOT / "scripts/ops/rehearse_rahgard_v2_migrations.py").read_text(encoding="utf-8")
+    role = source.index("CREATE ROLE rahgard_pilot_ddl_owner NOLOGIN")
+    restore = source.index('"pg_restore", "-U", OWNER')
+    assert role < restore
+    assert "current_0028 = migration_rows[-1][\"migration_id\"] == \"0028_server_ai_provider_actor_context\"" in source
+    assert "target_numbers = (29,)" in source
+
+
+def test_0029_live_executor_binds_backup_and_exact_sql_not_stale_release_marker():
+    source = (ROOT / "deploy/staging/upgrade-029-owner-bootstrap.sh").read_text(encoding="utf-8")
+    assert 'e.get("backup_sha256") != backup_sha' in source
+    assert 'e.get("migration_0029_sha256") != migration_sha' in source
+    assert 'len(rows)!=28' in source
+    assert "ALREADY_APPLIED" not in source
+    assert "docker compose down -v" not in source
 
 
 def test_t01_deploy_uses_the_existing_v2_environment_and_checks_active_identity():
