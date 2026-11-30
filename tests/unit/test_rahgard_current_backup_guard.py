@@ -319,6 +319,14 @@ def test_0029_live_executor_binds_backup_and_exact_sql_not_stale_release_marker(
     assert "docker compose down -v" not in source
 
 
+def test_owner_operator_checks_mfa_mount_as_root_but_keeps_operator_identity():
+    source = (ROOT / "deploy/staging/server-owner-operator.sh").read_text(encoding="utf-8")
+    assert '[[ "$(id -un)" == "$expected_user" ]]' in source
+    assert "sudo -n python3 \"$release/scripts/ops/rahgard_runtime_compose.py\"" in source
+    assert '"${compose[@]}" run --rm --no-deps --interactive owner-operator "$@"' in source
+    assert "sudo -E" not in source
+
+
 def test_t01_deploy_uses_the_existing_v2_environment_and_checks_active_identity():
     deploy = (ROOT / "deploy/staging/deploy.sh").read_text(encoding="utf-8")
     backup = (ROOT / "deploy/staging/backup.sh").read_text(encoding="utf-8")

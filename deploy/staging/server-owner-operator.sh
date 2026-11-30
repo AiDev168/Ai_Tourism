@@ -37,8 +37,18 @@ export RAHGARD_RELEASE_SHA="$sha"
 export RAHGARD_PILOT_DATABASE_MARKER="$marker"
 export RAHGARD_SERVER_OPERATOR_PRINCIPAL=ssh:zoneroot
 
-source "$release/deploy/staging/compose-runtime.sh"
-compose=()
-rahgard_compose_init "$env_file" "$release" compose
+tmp=$(mktemp "${TMPDIR:-/tmp}/rahgard-owner-compose.XXXXXX")
+trap 'rm -f -- "$tmp"' EXIT
+# The dedicated MFA directory is intentionally mode 0700 and owned by the API
+# UID. Validate its path and fixed credential filenames as root, while keeping
+# the authenticated operator process and Docker client under zoneroot.
+sudo -n python3 "$release/scripts/ops/rahgard_runtime_compose.py" \
+  --env-file "$env_file" --release "$release" --format nul > "$tmp"
+mapfile -d '' -t compose < "$tmp"
+rm -f -- "$tmp"
+trap - EXIT
+[[ ${#compose[@]} -ge 6 && "${compose[0]}" == docker && "${compose[1]}" == compose ]] || {
+  echo 'BLOCKED: protected Compose selector returned invalid arguments.' >&2; exit 2;
+}
 compose+=( -f "$release/deploy/staging/compose.owner-operator.yaml" )
 "${compose[@]}" run --rm --no-deps --interactive owner-operator "$@"
