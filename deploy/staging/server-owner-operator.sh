@@ -51,4 +51,9 @@ trap - EXIT
   echo 'BLOCKED: protected Compose selector returned invalid arguments.' >&2; exit 2;
 }
 compose+=( -f "$release/deploy/staging/compose.owner-operator.yaml" )
-"${compose[@]}" run --rm --no-deps --interactive owner-operator "$@"
+operator_uid=$(id -u)
+operator_gid=$(id -g)
+[[ "$operator_uid" =~ ^[0-9]+$ && "$operator_gid" =~ ^[0-9]+$ ]] || {
+  echo 'BLOCKED: authorized operator numeric identity is invalid.' >&2; exit 2;
+}
+"${compose[@]}" run --rm --no-deps --interactive --user "$operator_uid:$operator_gid" owner-operator "$@"

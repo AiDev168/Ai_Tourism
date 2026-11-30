@@ -60,6 +60,15 @@ class OwnerOperatorBlocked(RuntimeError):
     """Safe, non-sensitive failure category for the operator CLI."""
 
 
+def _password_file_mode_allowed(mode: int, file_owner_uid: int, process_uid: int) -> bool:
+    if mode in {0o400, 0o440, 0o444, 0o600}:
+        return True
+    # The VPS read-only Compose secret is host-owned by the SSH operator
+    # (0640) and mounted into this one-shot process. Accept it only when the
+    # container UID maps to that exact owner; do not widen group/world access.
+    return mode == 0o640 and file_owner_uid == process_uid
+
+
 def mask_email(email: str) -> str:
     local, domain = email.split("@", 1)
     if len(local) <= 2:
@@ -126,7 +135,9 @@ def _connect(environ: dict[str, str] | None = None):
         if (password_file != Path("/run/secrets/pg_owner_password")
                 or not password_file.is_file() or password_file.is_symlink()):
             raise OwnerOperatorBlocked("database_secret_file_invalid")
-        if os.name != "nt" and stat.S_IMODE(info.st_mode) not in {0o400, 0o440, 0o444, 0o600}:
+        if os.name != "nt" and not _password_file_mode_allowed(
+            stat.S_IMODE(info.st_mode), info.st_uid, os.getuid()
+        ):
             raise OwnerOperatorBlocked("database_secret_file_permissions_invalid")
         password = password_file.read_text(encoding="utf-8").strip()
     except OSError:

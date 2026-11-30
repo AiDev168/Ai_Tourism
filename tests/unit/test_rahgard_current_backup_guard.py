@@ -323,7 +323,7 @@ def test_owner_operator_checks_mfa_mount_as_root_but_keeps_operator_identity():
     source = (ROOT / "deploy/staging/server-owner-operator.sh").read_text(encoding="utf-8")
     assert '[[ "$(id -un)" == "$expected_user" ]]' in source
     assert "sudo -n python3 \"$release/scripts/ops/rahgard_runtime_compose.py\"" in source
-    assert '"${compose[@]}" run --rm --no-deps --interactive owner-operator "$@"' in source
+    assert '"${compose[@]}" run --rm --no-deps --interactive --user "$operator_uid:$operator_gid" owner-operator "$@"' in source
     assert "sudo -E" not in source
 
 

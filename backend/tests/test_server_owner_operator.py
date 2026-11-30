@@ -41,6 +41,12 @@ def test_mask_email_keeps_only_a_small_recognition_hint():
     assert owner_ops.mask_email("ab@example.com") == "a*@example.com"
 
 
+def test_operator_database_secret_accepts_0640_only_for_owning_container_uid():
+    assert owner_ops._password_file_mode_allowed(0o640, 1002, 1002)
+    assert not owner_ops._password_file_mode_allowed(0o640, 1002, 10001)
+    assert not owner_ops._password_file_mode_allowed(0o660, 1002, 1002)
+
+
 def test_bootstrap_grants_only_t01_capabilities_and_audits_operator_principal():
     conn = RecordingConnection()
     owner = {"user_id": "owner-uuid", "account_status": "active", "is_synthetic": False}
