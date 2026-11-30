@@ -304,6 +304,8 @@ def test_0029_restore_rehearsal_creates_existing_ddl_owner_before_pg_restore():
     assert role < restore
     assert "current_0028 = migration_rows[-1][\"migration_id\"] == \"0028_server_ai_provider_actor_context\"" in source
     assert "target_numbers = (29,)" in source
+    assert '"migration_0029_rehearsal": "passed" if current_0028 else None' in source
+    assert '"restore_isolated_networkless": True' in source
 
 
 def test_0029_live_executor_binds_backup_and_exact_sql_not_stale_release_marker():

@@ -661,6 +661,10 @@ def rehearse(args: argparse.Namespace) -> dict:
             apex_auth = test_apex_auth(container, *args.apex_auth_images, args.openssl, browser=args.apex_browser)
         return {
             "backup": args.backup.name, "backup_sha256": digest, "checksum_hmac_and_archive": "passed",
+            "backup_hmac_decrypt_archive": "passed",
+            "data_counts_preserved": after == before,
+            "restore_isolated_networkless": True,
+            "migration_0029_rehearsal": "passed" if current_0028 else None,
             "migration_sql_source_sha": args.source_sha, "postgresql_image_id": PG_IMAGE,
             "before_migration_count": len(base_numbers), "after_migration_count": len(base),
             "after_ledger": base,
