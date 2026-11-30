@@ -137,13 +137,17 @@ for row in rows:
 PY
 
 ledger=$(docker exec "$db_id" psql -XqAt -v ON_ERROR_STOP=1 -U "$db_owner" -d "$database" -c \
-  "SELECT (SELECT count(*) FROM system.schema_migrations)||'|'||(SELECT max(migration_id) FROM system.schema_migrations)||'|'||(SELECT rtrim(sha256) FROM system.schema_migrations WHERE migration_id='0028_server_ai_provider_actor_context')||'|'||(SELECT count(*) FROM system.schema_migrations WHERE migration_id='0029_server_operator_owner_bootstrap')")
-[[ "$ledger" == "27|0028_server_ai_provider_actor_context|$hash_28|0" ]] || {
-  echo 'Live migration ledger is not the exact expected 0028 prefix; no DDL applied.' >&2; exit 2;
-}
+  "SELECT (SELECT count(*) FROM system.schema_migrations)||'|'||(SELECT max(migration_id) FROM system.schema_migrations)||'|'||(SELECT rtrim(sha256) FROM system.schema_migrations WHERE migration_id='0028_server_ai_provider_actor_context')||'|'||(SELECT count(*) FROM system.schema_migrations WHERE migration_id='0029_server_operator_owner_bootstrap')||'|'||COALESCE((SELECT rtrim(sha256) FROM system.schema_migrations WHERE migration_id='0029_server_operator_owner_bootstrap'),'')")
 identity=$(docker exec "$db_id" psql -XqAt -F '|' -v ON_ERROR_STOP=1 -U "$db_owner" -d "$database" -c \
   "SELECT current_database(),current_setting('server_version_num')::int/10000,current_user,(SELECT count(*) FROM public.rahgard_private_pilot_marker),(SELECT min(marker_value) FROM public.rahgard_private_pilot_marker),(SELECT rolsuper FROM pg_roles WHERE rolname=current_user)")
 [[ "$identity" == "$database|17|$db_owner|1|$marker|t" ]] || { echo 'Live database identity/role/marker mismatch; no DDL applied.' >&2; exit 2; }
+if [[ "$ledger" == "28|0029_server_operator_owner_bootstrap|$hash_28|1|$hash_29" ]]; then
+  echo "ALREADY_APPLIED source=$target_sha ledger_rows=28 migration_0029_sha256=$hash_29 no_ddl=true"
+  exit 0
+fi
+[[ "$ledger" == "27|0028_server_ai_provider_actor_context|$hash_28|0|" ]] || {
+  echo 'Live migration ledger is not the exact expected 0028 prefix; no DDL applied.' >&2; exit 2;
+}
 counts_before=$(docker exec "$db_id" psql -XqAt -F '|' -v ON_ERROR_STOP=1 -U "$db_owner" -d "$database" -c \
   "SELECT (SELECT count(*) FROM identity.users),(SELECT count(*) FROM identity.web_sessions),(SELECT count(*) FROM travel.trips),(SELECT count(*) FROM conversation.conversations),(SELECT count(*) FROM travel.itineraries),(SELECT count(*) FROM partner.organizations),(SELECT count(*) FROM partner.platform_grants WHERE revoked_at IS NULL),(SELECT count(*) FROM identity.catalogue_review_grants WHERE revoked_at IS NULL)")
 docker exec -i -e RAHGARD_PILOT_DATABASE_MARKER="$marker" -e RAHGARD_PILOT_MIGRATION_0028_SHA256="$hash_28" \
@@ -153,6 +157,6 @@ counts_after=$(docker exec "$db_id" psql -XqAt -F '|' -v ON_ERROR_STOP=1 -U "$db
   "SELECT (SELECT count(*) FROM identity.users),(SELECT count(*) FROM identity.web_sessions),(SELECT count(*) FROM travel.trips),(SELECT count(*) FROM conversation.conversations),(SELECT count(*) FROM travel.itineraries),(SELECT count(*) FROM partner.organizations),(SELECT count(*) FROM partner.platform_grants WHERE revoked_at IS NULL),(SELECT count(*) FROM identity.catalogue_review_grants WHERE revoked_at IS NULL)")
 [[ "$counts_before" == "$counts_after" ]] || { echo 'Existing account/traveler/company/grant counts changed; inspect immediately.' >&2; exit 3; }
 after=$(docker exec "$db_id" psql -XqAt -v ON_ERROR_STOP=1 -U "$db_owner" -d "$database" -c \
-  "SELECT count(*)||'|'||(SELECT max(migration_id) FROM system.schema_migrations)||'|'||(SELECT rtrim(sha256) FROM system.schema_migrations WHERE migration_id='0029_server_operator_owner_bootstrap')")
+  "SELECT (SELECT count(*) FROM system.schema_migrations)||'|'||(SELECT max(migration_id) FROM system.schema_migrations)||'|'||(SELECT rtrim(sha256) FROM system.schema_migrations WHERE migration_id='0029_server_operator_owner_bootstrap')")
 [[ "$after" == "28|0029_server_operator_owner_bootstrap|$hash_29" ]] || { echo 'Post-migration ledger verification failed.' >&2; exit 3; }
 echo "MIGRATION_0029_PASS source=$target_sha ledger_rows=28 data_counts_preserved=true no_volume_change=true"

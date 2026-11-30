@@ -314,7 +314,8 @@ def test_0029_live_executor_binds_backup_and_exact_sql_not_stale_release_marker(
     assert 'e.get("migration_0029_sha256") != migration_sha' in source
     assert 'len(rows)!=28' in source
     assert "SELECT (SELECT count(*) FROM system.schema_migrations)||" in source
-    assert "ALREADY_APPLIED" not in source
+    assert 'ALREADY_APPLIED source=$target_sha' in source
+    assert 'COALESCE((SELECT rtrim(sha256) FROM system.schema_migrations WHERE migration_id=' in source
     assert "docker compose down -v" not in source
 
 
