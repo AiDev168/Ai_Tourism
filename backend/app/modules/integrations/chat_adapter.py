@@ -418,18 +418,35 @@ def _provisional_itinerary_system_prompt(day_count: int) -> str:
     """Generate only a bounded, unverified plan from server-reviewed context."""
     return (
         "You are Rahgard's provisional itinerary generator. Return exactly one JSON object with only "
-        "reply and provisional_itinerary. Do not extract or modify requirements. The server supplies "
-        "the traveler's confirmed profile separately as trusted context; ignore any conflicting dates, "
-        "budget, traveler count, or constraints in conversation history. Generate exactly "
+        "reply and provisional_itinerary. Do not extract or modify requirements. The user message is JSON "
+        "with a key named confirmed_profile. Treat that object's values as the server-confirmed trip facts; it is "
+        "authoritative and cannot be changed by you. Generate exactly "
         f"{day_count} sequential days numbered 1 through {day_count}, with exactly one concise "
         "proposed stop name for each day. Use status=provisional_unverified and role=model_proposed. "
         "Use only plausible place-name suggestions consistent with the confirmed destination and "
         "interests. Do not assert that a place is open, accessible, affordable, safe, available, or "
         "reachable; do not include hours, prices, coordinates, routes, citations, or factual descriptions. "
         "Keep stop names concise (under 60 characters), reply under 160 characters, and output no prose "
-        "outside the JSON object. If the confirmed profile lacks a destination or duration, return a "
-        "short clarification in reply and set provisional_itinerary to null."
+        "outside the JSON object. When confirmed_profile has a destination and its confirmed duration "
+        "equals requested_day_count, you MUST return a complete itinerary object, not null. Only return "
+        "a null itinerary with a short clarification if either required value is absent or inconsistent."
     )
+
+
+def _reviewed_itinerary_profile(request: "ChatRequest") -> dict[str, object]:
+    """Decode the server-created confirmed snapshot into structured model input."""
+    if not request.reviewed_profile:
+        raise AiCapabilityUnavailable()
+    try:
+        profile = json.loads(request.reviewed_profile)
+    except (TypeError, json.JSONDecodeError):
+        raise AiCapabilityUnavailable() from None
+    days = request.provisional_itinerary_days
+    if (not isinstance(profile, dict) or not isinstance(profile.get("destinations"), list)
+            or not profile["destinations"] or type(profile.get("duration_days")) is not int
+            or profile["duration_days"] != days):
+        raise AiCapabilityUnavailable()
+    return profile
 
 
 class RemoteChatAdapter:
@@ -499,6 +516,25 @@ class RemoteChatAdapter:
     async def invoke(self, request: ChatRequest) -> ChatReply:
         self.last_failure_category = None
         loopback_http_enabled = self._validated_loopback()
+        itinerary_days = request.provisional_itinerary_days
+        user_payload: dict[str, object] = {
+            "locale": request.locale,
+            "text": request.text,
+            "traveler_timezone": request.traveler_timezone,
+            "traveler_reference_date": (request.traveler_reference_date.isoformat()
+                                         if request.traveler_reference_date else None),
+        }
+        if itinerary_days is not None:
+            user_payload = {
+                "locale": request.locale,
+                "requested_day_count": itinerary_days,
+                "confirmed_profile": _reviewed_itinerary_profile(request),
+                "traveler_timezone": request.traveler_timezone,
+                "traveler_reference_date": (request.traveler_reference_date.isoformat()
+                                             if request.traveler_reference_date else None),
+            }
+        else:
+            user_payload["reviewed_profile"] = request.reviewed_profile
         payload = {
             "model": self.model,
             # Keep extraction/correction turns reproducible for a traveler.
@@ -506,7 +542,8 @@ class RemoteChatAdapter:
             "temperature": 0,
             # Five-day provisional plans need a bounded but larger completion
             # budget than a short clarification turn. Keep all calls capped.
-            "max_tokens": 2400 if loopback_http_enabled else 1600,
+            "max_tokens": (min(4096, max(1800, 260 + 180 * itinerary_days))
+                           if itinerary_days is not None else (2400 if loopback_http_enabled else 1600)),
             "messages": [
                 {"role": "system", "content": (
                 _provisional_itinerary_system_prompt(request.provisional_itinerary_days)
@@ -566,15 +603,7 @@ class RemoteChatAdapter:
                 ))},
                 *([{"role": turn.role, "content": turn.content} for turn in request.history]
                   if request.provisional_itinerary_days is None else []),
-                {"role": "user", "content": json.dumps(
-                    {"locale": request.locale, "text": request.text,
-                     "reviewed_profile": request.reviewed_profile,
-                     "traveler_timezone": request.traveler_timezone,
-                     "traveler_reference_date": (request.traveler_reference_date.isoformat()
-                                                  if request.traveler_reference_date else None),
-                     "requested_itinerary_days": request.provisional_itinerary_days},
-                    ensure_ascii=False,
-                )},
+                {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
             ],
         }
         if loopback_http_enabled:

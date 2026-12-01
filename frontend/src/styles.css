@@ -1260,6 +1260,9 @@ html[data-rahgard-theme="light"] .unified-trip-experience .profile-next-step,
 html[data-rahgard-theme="light"] .unified-trip-experience .privacy-notice {
   color: #465471;
 }
+html[data-rahgard-theme="light"] .unified-trip-experience .trip-field-optional {
+  color: #5b3d78;
+}
 html[data-rahgard-theme="light"] .rahgard-chat-greeting {
   background: #ece3ff; border-color: #a48bd7;
 }
@@ -1693,4 +1696,9 @@ html[data-rahgard-theme="dark"] .unified-trip-experience .rahgard-progress-steps
   background: #22433e;
   color: #d2ffe7;
   border-color: #649e89;
+}
+html[data-rahgard-theme="dark"] .unified-trip-experience .privacy-notice {
+  color: #e6e1f3;
+  background: #20283d;
+  border-color: #7c6ba4;
 }

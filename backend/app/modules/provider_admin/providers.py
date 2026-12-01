@@ -27,6 +27,7 @@ from app.modules.integrations.chat_adapter import (
     _lm_studio_itinerary_response_format,
     _parse_provider_content,
     _provisional_itinerary_system_prompt,
+    _reviewed_itinerary_profile,
 )
 
 CAPABILITIES = frozenset({"chat", "vision", "embedding", "reranking"})
@@ -400,15 +401,15 @@ class OpenAiCompatibleProviderAdapter:
         messages = [{"role": "system", "content": system_prompt}]
         if itinerary_days is None:
             messages.extend({"role": item.role, "content": item.content} for item in request.history)
-        context = {
-            "traveler_timezone": request.traveler_timezone,
-            "traveler_reference_date": (
-                request.traveler_reference_date.isoformat() if request.traveler_reference_date else None
-            ),
-            "reviewed_profile": request.reviewed_profile,
-        }
-        messages.append({"role": "system", "content": "Context only: " + json.dumps(context, ensure_ascii=False)})
         if itinerary_days is None:
+            context = {
+                "traveler_timezone": request.traveler_timezone,
+                "traveler_reference_date": (
+                    request.traveler_reference_date.isoformat() if request.traveler_reference_date else None
+                ),
+                "reviewed_profile": request.reviewed_profile,
+            }
+            messages.append({"role": "system", "content": "Context only: " + json.dumps(context, ensure_ascii=False)})
             messages.append({"role": "user", "content": request.text})
         else:
             messages.append({
@@ -416,13 +417,19 @@ class OpenAiCompatibleProviderAdapter:
                 "content": json.dumps({
                     "locale": request.locale,
                     "requested_day_count": itinerary_days,
+                    "confirmed_profile": _reviewed_itinerary_profile(request),
+                    "traveler_timezone": request.traveler_timezone,
+                    "traveler_reference_date": (
+                        request.traveler_reference_date.isoformat()
+                        if request.traveler_reference_date else None
+                    ),
                 }, ensure_ascii=False),
             })
         base_token_budget = min(self.config.max_tokens, 4096)
         if itinerary_days is not None:
             # A short-chat token budget is insufficient for a strict day list.
             # Keep generation bounded and leave ordinary turns unchanged.
-            base_token_budget = min(4096, max(base_token_budget, 240 + 200 * itinerary_days))
+            base_token_budget = min(4096, max(base_token_budget, 1800, 260 + 180 * itinerary_days))
         body: dict[str, object] = {
             "model": self.config.model_id,
             "max_tokens": base_token_budget,

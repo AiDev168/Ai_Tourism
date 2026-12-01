@@ -207,7 +207,9 @@ def test_remote_loopback_itinerary_route_uses_the_same_strict_day_schema():
         loopback_http_port=1234, transport=httpx.MockTransport(handler),
     )
     result = asyncio.run(permitted.invoke(ChatRequest(
-        locale="fa-IR", text="Generate a plan", provisional_itinerary_days=3,
+        locale="fa-IR", text="Generate a plan",
+        reviewed_profile='{"destinations":["Shiraz"],"duration_days":3}',
+        provisional_itinerary_days=3,
     )))
     assert len(result.provisional_itinerary.days) == 3
     assert captured[0]["response_format"]["json_schema"]["name"] == "rahgard_provisional_itinerary"

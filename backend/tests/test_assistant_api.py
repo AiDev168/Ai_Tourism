@@ -556,6 +556,34 @@ def test_llm_ambiguity_is_preserved_instead_of_choosing_fallback_guess():
     assert candidate.fields.origin.source == 'llm'
 
 
+def test_llm_rejects_sentence_fragment_as_origin_and_does_not_promote_its_city_to_destination():
+    text = "تهران می‌خواهم فردا برای دو روز"
+    candidate = _candidate_profile(
+        text, 'fa-IR',
+        {'origin': text, 'destination': 'تهران'},
+        {'origin': text, 'destination': text},
+        model_only=True,
+    )
+    assert candidate.fields.origin.status == 'missing'
+    assert candidate.fields.origin.value is None
+    assert candidate.fields.destination.status == 'missing'
+    assert candidate.fields.destination.value is None
+    assert candidate.clarification.missing_fields == ['destination', 'duration_days']
+
+
+def test_llm_keeps_role_specific_origin_and_destination_in_persian_route():
+    text = "از تهران می‌خواهم فردا برای دو روز بروم شیراز"
+    candidate = _candidate_profile(
+        text, 'fa-IR',
+        {'origin': 'تهران', 'destination': 'شیراز'},
+        {'origin': text, 'destination': text},
+        model_only=True,
+    )
+    assert candidate.fields.origin.value == 'تهران'
+    assert candidate.fields.destination.value == 'شیراز'
+    assert candidate.fields.origin.source == candidate.fields.destination.source == 'llm'
+
+
 def test_relative_departure_keeps_stored_traveler_anchor_and_does_not_become_duration():
     text = "\u0627\u0632 \u067e\u0633\u200c\u0641\u0631\u062f\u0627 \u0628\u0631\u0645 \u0634\u06cc\u0631\u0627\u0632"
     candidate = _candidate_profile(

@@ -319,6 +319,70 @@ def _evidence_span(text: str, quote: str) -> tuple[int, int, str] | None:
     return original_start, original_end, text[original_start:original_end]
 
 
+def _clean_place_value(value: str) -> bool:
+    """Reject sentence fragments masquerading as a city or place name."""
+    candidate = value.strip().strip(".,;:،؛")
+    words = candidate.split()
+    if not candidate or len(candidate) > 80 or not 1 <= len(words) <= 4:
+        return False
+    # A place label may contain letters, spaces, apostrophes and hyphens only.
+    # Digits, sentence punctuation, and verb/date/duration clauses are never a
+    # city value, even if the whole phrase is literally present in the request.
+    if any(not (char.isalpha() or char.isspace() or char in "-'’") for char in candidate):
+        return False
+    tokens = {_normalize_evidence(word) for word in words}
+    forbidden = {
+        'میخواهم', 'میخوام', 'میخواهیم', 'میخوایم', 'بروم', 'برم', 'برویم', '\u0645\u06cc\u0631\u0648\u06cc\u0645',
+        'فردا', 'پسفردا', 'امروز', 'روز', 'روزه', 'هفته', 'ماه', 'برای', 'میلیون', 'تومان',
+        'want', 'wanna', 'tomorrow', 'today', 'day', 'days', 'week', 'weeks',
+        'travel', 'trip', 'go', 'going', 'leave', 'from', 'to',
+    }
+    return not tokens.intersection(forbidden)
+
+
+def _place_role_is_supported(text: str, value: str, field_name: str,
+                             fallback_value: Any, source_quote: str) -> bool:
+    """Require contextual evidence for the geographic role, not just a name.
+
+    A deterministic value already found in role-specific syntax is valid. For
+    LLM-only interpretations, inspect the original sentence around the cited
+    place for explicit origin/destination cues. A correction such as “Tehran
+    instead” remains valid when it explicitly replaces a previous destination.
+    """
+    normalized_value = _normalize_evidence(value)
+    if normalized_value == _normalize_evidence(str(fallback_value or '')):
+        return True
+    normalized_text, _ = _normalized_evidence_map(text)
+    cursor = 0
+    cues_before = {
+        'origin': ('از', 'ازمبدا', 'from', 'departingfrom', 'origin'),
+        'destination': ('به', 'بهسمت', 'مقصد', 'تا', 'برم', 'بروم', 'برویم', 'راهی',
+                        'to', 'toward', 'towards', 'destination'),
+    }[field_name]
+    cues_after = {
+        'origin': ('مبدا', 'origin'),
+        'destination': ('برو', 'برم', 'برویم', 'سفرکن', 'بروم', 'travelto', 'go', 'going'),
+    }[field_name]
+    while True:
+        start = normalized_text.find(normalized_value, cursor)
+        if start < 0:
+            break
+        end = start + len(normalized_value)
+        before = normalized_text[max(0, start - 36):start]
+        after = normalized_text[end:min(len(normalized_text), end + 42)]
+        if any(before.endswith(cue) for cue in cues_before) or any(cue in after for cue in cues_after):
+            return True
+        cursor = end
+    quote = _normalize_evidence(source_quote)
+    if field_name == 'destination' and any(marker in quote for marker in (
+        'instead', 'بهجای', 'بل', 'اقصد', 'اقصد', 'بدلا',
+    )):
+        # A destination correction is semantic role evidence when the new
+        # place follows the correction marker in the source quote.
+        return normalized_value in quote
+    return False
+
+
 def _candidate_profile(text: str, locale: str, hints: dict[str, Any], evidence: dict[str, str],
                        ambiguous: dict[str, list[str]] | None = None, *,
                        traveler_timezone: str | None = None,
@@ -391,7 +455,12 @@ def _candidate_profile(text: str, locale: str, hints: dict[str, Any], evidence: 
         value = quoted_field.value if quoted_field and quoted_field.status == 'known' else None
         if key in {'destination', 'origin'}:
             if (not isinstance(raw_value, str) or not raw_value.strip()
-                    or _normalize_evidence(raw_value.strip()) not in _normalize_evidence(source_quote)):
+                    or not _clean_place_value(raw_value)
+                    or _normalize_evidence(raw_value.strip()) not in _normalize_evidence(source_quote)
+                    or not _place_role_is_supported(
+                        text, raw_value.strip(), key, getattr(profile.fields, field_name).value,
+                        source_quote,
+                    )):
                 continue
             value = raw_value.strip()
         elif key in {'duration_days', 'traveler_count'}:
