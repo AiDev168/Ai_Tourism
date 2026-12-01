@@ -24,27 +24,27 @@ import {
 
 const catalog = new ApiDestinationCatalogPort();
 
-const provisionalText: Record<Locale, { title: string; heading: string; warning: string; save: string; saved: string; edit: string; name: string; note: string; move: string; remove: string; add: string; saveChanges: string; model: string; traveler: string }> = {
+const provisionalText: Record<Locale, { title: string; heading: string; warning: string; save: string; saved: string; edit: string; name: string; note: string; move: string; remove: string; add: string; saveChanges: string; model: string; traveler: string; map: string }> = {
   'fa-IR': {
     title: 'پیش‌نویس برنامه سفر', heading: 'برنامه پیشنهادی موقت',
     warning: 'این برنامه تأییدنشده است. نام مکان‌ها فقط پیشنهاد اولیه‌اند؛ ساعت کار، قیمت، مسیر، دسترسی و ایمنی بررسی نشده‌اند.',
     save: 'ذخیره پیش‌نویس موقت', saved: 'پیش‌نویس موقت ذخیره شد.', edit: 'ویرایش برنامه موقت', name: 'نام مکان پیشنهادی',
     note: 'یادداشت شما', move: 'انتقال به روز', remove: 'حذف', add: 'افزودن مکانِ واردشده توسط شما', saveChanges: 'ذخیره ویرایش‌ها',
-    model: 'پیشنهاد هوش مصنوعی؛ تأییدنشده', traveler: 'مکان واردشده توسط شما',
+    model: 'پیشنهاد دانش هوش مصنوعی — تأییدنشده', traveler: 'مکان واردشده توسط شما', map: 'نامزد نقشه — تأییدنشده',
   },
   'en-US': {
     title: 'Provisional trip draft', heading: 'Preliminary trip plan',
     warning: 'This plan is unverified. Place names are preliminary suggestions; hours, prices, routes, access and safety have not been checked.',
     save: 'Save provisional draft', saved: 'Provisional draft saved.', edit: 'Edit provisional plan', name: 'Suggested place name',
     note: 'Your note', move: 'Move to day', remove: 'Remove', add: 'Add a place you provide', saveChanges: 'Save edits',
-    model: 'AI suggestion; unverified', traveler: 'Place provided by you',
+    model: 'AI-generated suggestion — unverified', traveler: 'Traveler-entered location', map: 'Map candidate — unverified',
   },
   ar: {
     title: 'مسودة رحلة مؤقتة', heading: 'خطة أولية للرحلة',
     warning: 'هذه الخطة غير موثقة. الأسماء اقتراحات أولية؛ ولم يتم التحقق من ساعات العمل أو الأسعار أو الطرق أو إمكانية الوصول أو السلامة.',
     save: 'حفظ المسودة المؤقتة', saved: 'حُفظت المسودة المؤقتة.', edit: 'تعديل الخطة المؤقتة', name: 'اسم المكان المقترح',
     note: 'ملاحظتك', move: 'النقل إلى اليوم', remove: 'حذف', add: 'إضافة مكان تحدده أنت', saveChanges: 'حفظ التعديلات',
-    model: 'اقتراح ذكاء اصطناعي غير موثق', traveler: 'مكان أدخلته أنت',
+    model: 'اقتراح معرفة الذكاء الاصطناعي — غير موثق', traveler: 'مكان أدخله المسافر', map: 'مرشح خريطة — غير موثق',
   },
 };
 
@@ -460,15 +460,22 @@ export function TravelerJourney({ locale, session, online, requirements, autoSta
   const displayedItineraryStatus = itineraryDirty
     ? !dayCountValid || locallyUnplannedDays.length ? 'partial' : 'complete'
     : itinerary?.status;
-  // Once a traveler has reviewed/confirmed their trip, they can make a clearly
-  // unverified, editable draft without first pressing "Find recommendations".
-  // If an actual catalogue check reports unresolved mandatory constraints,
-  // retain the existing restrictive needs_confirmation gate.
+  // AI-only planning is offered only after a successful server-side catalogue
+  // check found no relevant eligible published destinations. Null is unknown,
+  // not evidence that the catalogue is empty.
   const provisionalPlanningAllowed = confirmed && Boolean(activeTrip)
-    && (!recommendations || recommendations.status === 'empty'
-      || (recommendations.status === 'needs_confirmation'
-        && recommendations.unresolved_fields.length === 1
-        && recommendations.unresolved_fields[0] === 'destination_resolution'));
+    && recommendations?.status === 'empty';
+  const provisionalStopLabel = (role: ProvisionalStop['role']) => role === 'model_proposed'
+    ? copy.provenanceModelStop
+    : role === 'traveler_provided' ? copy.provenanceTravelerStop : copy.provenanceMapStop;
+  const provisionalPlanLabel = (days: Array<{ stops: Array<{ role: ProvisionalStop['role'] }> }>) => {
+    const roles = new Set(days.flatMap(day => day.stops.map(stop => stop.role)));
+    if (roles.size > 1) return copy.provenanceMixedPlan;
+    if (roles.has('model_proposed')) return copy.provenanceModelPlan;
+    if (roles.has('map_reviewed_candidate')) return copy.provenanceMapStop;
+    if (roles.has('traveler_provided')) return copy.provenanceTravelerPlan;
+    return copy.provenanceEmptyPlan;
+  };
 
   const resolveNames = async (names: string[], explicitChoices: readonly { index: number; destinationId: string }[] = []) => {
     const sequence = ++resolutionSequenceRef.current;
@@ -670,8 +677,14 @@ export function TravelerJourney({ locale, session, online, requirements, autoSta
       if (value.status === 401) { setError(copy.sessionExpired); onSessionExpired(); return; }
       if (value.status === 403) { setError(copy.forbidden); return; }
       if (value.status === 404) { setError(copy.forbidden); return; }
+      if (value.code === 'catalogue_recommendations_available') { setError(copy.catalogueRecommendationsAvailable); return; }
+      if (value.code === 'trip_profile_needs_confirmation') { setError(copy.recommendationClarify); return; }
+      if (value.code === 'catalogue_unavailable') { setError(copy.recommendationUnavailable); return; }
+      if (value.code === 'no_eligible_recommendations' || value.code === 'recommendation_outdated') {
+        setRecommendations(null); setError(copy.recommendationUnavailable); return;
+      }
       if (value.status === 409) { setError(copy.conflict); return; }
-      if (value.status === 503) { setError(copy.recommendationUnavailable); return; }
+      if (value.status === 503) { setError(assistantCopy[locale].unavailable); return; }
     }
     setError(online ? copy.genericError : copy.offline);
   };
@@ -1290,16 +1303,42 @@ export function TravelerJourney({ locale, session, online, requirements, autoSta
 
   const findRecommendations = async () => {
     if (!session || !activeTrip || !confirmed || dirty || !online) { if (!online) setError(copy.offline); return; }
+    if (!dayCountValid) { setError(copy.dayCountInvalid); return; }
     setBusy(true); setError(''); setStatus('');
     try {
-      const result = await travelerApi.recommend(csrf, activeTrip.trip_id, activeTrip.destination_ids ?? []);
-      setRecommendations(result); setItinerary(null);
+      let result: RecommendationResult;
+      let currentTrip = activeTrip;
+      if (recommendations?.status === 'available' && recommendations.trip_version === activeTrip.version) {
+        result = recommendations;
+      } else {
+        result = await travelerApi.recommend(csrf, activeTrip.trip_id, activeTrip.destination_ids ?? []);
+        setRecommendations(result);
+        setItinerary(null);
+        currentTrip = await travelerApi.getTrip(activeTrip.trip_id);
+        setActiveTrip(currentTrip);
+      }
+      if (result.status === 'available' && result.items.length) {
+        // Use the newly returned request ID and freshly read trip revision
+        // directly; do not rely on asynchronous React state updates here.
+        if (result.trip_version !== currentTrip.version) {
+          setRecommendations(null);
+          setError(copy.conflict);
+          return;
+        }
+        const saved = await travelerApi.createItinerary(csrf, currentTrip.trip_id, {
+          recommendation_request_id: result.recommendation_request_id,
+          day_count: dayCount,
+          locale,
+        });
+        setItinerary(saved); setEditableStops(saved.stops.slice()); setDayCount(saved.day_count);
+        setItineraryDirty(false); setStatus(copy.itinerarySaved);
+        setActiveTrip(await travelerApi.getTrip(currentTrip.trip_id));
+        return;
+      }
       if (result.status === 'empty' || result.status === 'needs_confirmation') {
         const savedDraft = await travelerApi.getProvisionalItinerary(activeTrip.trip_id).catch(() => null);
         if (savedDraft) { setProvisionalItinerary(savedDraft); setProvisionalDays(savedDraft.days); }
       }
-      const refreshed = await travelerApi.getTrip(activeTrip.trip_id);
-      setActiveTrip(refreshed);
       if (result.reason_code === 'requirement_consent_stale') {
         setConfirmed(false);
         setError(localizeRecommendationCode(locale, result.reason_code));
@@ -1366,20 +1405,6 @@ export function TravelerJourney({ locale, session, online, requirements, autoSta
       ? { ...day, stops: [...day.stops, { name, role: 'traveler_provided', day_number: dayNumber, stop_order: day.stops.length + 1, notes_by_locale: {} }] }
       : day));
     setNewProvisionalStop(''); setProvisionalDirty(true);
-  };
-
-  const createItinerary = async () => {
-    if (!session || !activeTrip || !recommendations || recommendations.status !== 'available' || !recommendations.items.length || !online) return;
-    if (!dayCountValid) { setError(copy.dayCountInvalid); return; }
-    setBusy(true); setError(''); setStatus('');
-    try {
-      const saved = await travelerApi.createItinerary(csrf, activeTrip.trip_id, {
-        recommendation_request_id: recommendations.recommendation_request_id, day_count: dayCount, locale,
-      });
-      setItinerary(saved); setEditableStops(saved.stops.slice()); setDayCount(saved.day_count); setItineraryDirty(false); setStatus(copy.itinerarySaved);
-      setActiveTrip(await travelerApi.getTrip(activeTrip.trip_id));
-    } catch (value) { applyFailure(value); }
-    finally { setBusy(false); }
   };
 
   const saveItinerary = async () => {
@@ -1816,7 +1841,6 @@ export function TravelerJourney({ locale, session, online, requirements, autoSta
               <ul>{extracted.accessibility.value.map(need => <li key={need}>{copy[need]}</li>)}</ul>
               <button type="button" onClick={() => document.getElementById('trip-follow-up')?.focus()}>{copy.requirementClarifyByEditing}</button>
             </div>}
-            {resolution?.kind === 'catalogue-empty' && <p className="journey-alert" role="status">{copy.recommendationEmpty}</p>}
             {resolution?.kind === 'catalogue-unavailable' && <p className="journey-error" role="alert">{copy.recommendationUnavailable}</p>}
             {resolution?.items.map((item, index) => item.kind === 'ambiguous' ? <fieldset key={index} className="destination-choice">
               <legend>{item.originalPhrase}</legend>
@@ -1828,7 +1852,17 @@ export function TravelerJourney({ locale, session, online, requirements, autoSta
           </div>}
           {confirmed && <div className="recommendation-controls">
             <h3>{copy.recommendationTitle}</h3>
-            <button type="button" onClick={() => void findRecommendations()} disabled={busy || !online}>{busy ? copy.checkingRecommendations : copy.findRecommendations}</button>
+            {!itinerary && <>
+              <label htmlFor="journey-day-count">{copy.dayCount}</label>
+              <input id="journey-day-count" type="number" min={1} max={Math.min(365, requestedTripDays ?? 365)} step={1} value={dayCount || ''}
+                aria-describedby="journey-day-count-help" aria-invalid={!dayCountValid}
+                onChange={event => setDayCount(event.currentTarget.value === '' ? 0 : event.currentTarget.valueAsNumber)} />
+              <p id="journey-day-count-help">{copy.dayCountHelp}</p>
+              {!dayCountValid && <p className="journey-error" role="alert">{copy.dayCountInvalid}</p>}
+            </>}
+            {!itinerary && <button type="button" className="primary itinerary-generate-action" onClick={() => void findRecommendations()}
+              disabled={busy || !online || !dayCountValid}>{busy ? copy.checkingRecommendations : copy.findRecommendations}</button>}
+            {itinerary && <p className="itinerary-coverage" role="status">{copy.itinerarySaved}</p>}
             {recommendations && recommendations.status !== 'available' && <div className="empty-state" role="status">
               <p>{recommendations.status === 'empty' ? copy.recommendationEmpty : recommendations.reason_code
                 ? localizeRecommendationCode(locale, recommendations.reason_code)
@@ -1842,12 +1876,9 @@ export function TravelerJourney({ locale, session, online, requirements, autoSta
             {provisionalPlanningAllowed && !provisionalCandidate && !provisionalItinerary && <section className="provisional-plan-card" aria-label={provisionalText[locale].title}>
               <span className="provisional-plan-badge">{provisionalText[locale].heading}</span>
               <h4>{provisionalText[locale].title}</h4>
+              <p className="destination-provenance" role="note">{copy.provenanceModelPlan}</p>
               <p>{provisionalText[locale].warning}</p>
-              <p>{locale === 'fa-IR'
-                ? 'برای این درخواست پیشنهاد تأییدشده‌ای پیدا نشد. می‌توانید یک پیش‌نویس روزبه‌روز و قابل ویرایش تهیه کنید.'
-                : locale === 'ar'
-                  ? 'لا توجد توصية موثقة لهذا الطلب. يمكنك إنشاء مسودة يومية قابلة للتعديل.'
-                  : 'There are no verified suggestions for this request. You can create an editable day-by-day draft.'}</p>
+              <p>{copy.recommendationEmpty}</p>
               <button id="generate-provisional-itinerary" className="primary" type="button" disabled={busy || !online || !assistantConfigured}
                 onClick={() => {
                   const duration = requestedTripDays ?? Number(durationText);
@@ -1878,6 +1909,7 @@ export function TravelerJourney({ locale, session, online, requirements, autoSta
             {(provisionalCandidate || provisionalItinerary) && provisionalPlanningAllowed && <section className="provisional-plan-card" aria-labelledby="provisional-plan-title">
               <span className="provisional-plan-badge">{provisionalText[locale].heading}</span>
               <h4 id="provisional-plan-title">{provisionalText[locale].title}</h4>
+              <p className="destination-provenance" role="note">{provisionalPlanLabel(provisionalItinerary?.days ?? provisionalCandidate?.days ?? [])}</p>
               <p>{provisionalText[locale].warning}</p>
               {provisionalCandidate && !provisionalItinerary && <>
                 <div className="provisional-plan-preview">
@@ -1885,7 +1917,7 @@ export function TravelerJourney({ locale, session, online, requirements, autoSta
                     const number = index + 1;
                     const day = provisionalCandidate.days.find(item => item.day_number === number);
                     return <div key={number}><strong>{copy.day} {formatNumber(locale, number)}</strong>
-                      {day?.stops.length ? <ul>{day.stops.map((stop, stopIndex) => <li key={`${number}-${stopIndex}`} dir="auto">{stop.name} <small>· {provisionalText[locale].model}</small></li>)}</ul> : <p className="unplanned-day">{copy.unplannedDay}</p>}
+                      {day?.stops.length ? <ul>{day.stops.map((stop, stopIndex) => <li key={`${number}-${stopIndex}`} dir="auto">{stop.name} <small>· {provisionalStopLabel(stop.role)}</small></li>)}</ul> : <p className="unplanned-day">{copy.unplannedDay}</p>}
                     </div>;
                   })}
                 </div>
@@ -1907,6 +1939,7 @@ export function TravelerJourney({ locale, session, online, requirements, autoSta
             </div>}
             {recommendations?.status === 'available' && recommendations.items.map(item => <article className="evidence-card" key={item.recommendation_id}>
               <h4 dir="auto">{item.localized_names[locale] ?? item.canonical_name}</h4>
+              <p className="destination-provenance" role="note">{copy.provenanceCatalogueStop}</p>
               <p>{item.city_name ? `${item.city_name} · ` : ''}{item.province_name}</p>
               <LocationReference locale={locale} coordinate={catalogueDestinations.find(destination => destination.destinationId === item.destination_id)?.coordinate} />
               <p>{item.explanation_key === 'published_area_candidate' ? copy.explanationArea : copy.explanationMatch}</p>
@@ -1937,16 +1970,8 @@ export function TravelerJourney({ locale, session, online, requirements, autoSta
             })()}
             {recommendations?.status === 'available' && <div className="itinerary-start">
               <h3>{copy.itineraryTitle}</h3>
+              <p className="destination-provenance" role="note">{copy.provenanceCataloguePlan}</p>
               <p>{copy.itinerarySuggestionWarning}</p>
-              {!itinerary && <>
-                <label htmlFor="journey-day-count">{copy.dayCount}</label>
-                <input id="journey-day-count" type="number" min={1} max={Math.min(365, requestedTripDays ?? 365)} step={1} value={dayCount || ''}
-                  aria-describedby="journey-day-count-help" aria-invalid={!dayCountValid}
-                  onChange={event => setDayCount(event.currentTarget.value === '' ? 0 : event.currentTarget.valueAsNumber)} />
-                <p id="journey-day-count-help">{copy.dayCountHelp}</p>
-                {!dayCountValid && <p className="journey-error" role="alert">{copy.dayCountInvalid}</p>}
-                <button type="button" className="primary itinerary-generate-action" onClick={() => void createItinerary()} disabled={busy || !online || !dayCountValid}>{copy.createItinerary}</button>
-              </>}
               {itinerary && <p>{copy.itinerarySaved}</p>}
             </div>}
           </div>}
@@ -2024,6 +2049,7 @@ export function TravelerJourney({ locale, session, online, requirements, autoSta
 
       {itinerary && <section className="saved-itinerary" aria-labelledby="saved-itinerary-title">
         <h3 id="saved-itinerary-title">{copy.itineraryTitle}</h3>
+        <p className="destination-provenance" role="note">{copy.provenanceCataloguePlan}</p>
         <p className={`itinerary-coverage itinerary-coverage-${displayedItineraryStatus ?? 'partial'}`} role="status">
           {displayedItineraryStatus === 'complete' ? copy.itineraryComplete : copy.itineraryPartial}
         </p>
@@ -2038,6 +2064,7 @@ export function TravelerJourney({ locale, session, online, requirements, autoSta
               <div className="saved-itinerary-stops">
                 {dayStops.map((stop, index) => <article className="saved-stop" key={stop.recommendation_id}>
                   <h5 dir="auto">{stop.localized_names?.[locale] ?? stop.canonical_name ?? stop.name ?? ''}</h5>
+                  <p className="destination-provenance" role="note">{copy.provenanceCatalogueStop}</p>
                   <LocationReference locale={locale} coordinate={catalogueDestinations.find(destination => destination.destinationId === stop.destination_id)?.coordinate} />
                   <label htmlFor={`stop-day-${stop.recommendation_id}`}>{copy.dayCount}</label>
                   <select id={`stop-day-${stop.recommendation_id}`} value={stop.day_number} onChange={event => {
@@ -2077,6 +2104,7 @@ export function TravelerJourney({ locale, session, online, requirements, autoSta
       {provisionalItinerary && <section className="saved-itinerary provisional-itinerary" aria-labelledby="provisional-itinerary-title">
         <span className="provisional-plan-badge">{provisionalText[locale].heading}</span>
         <h3 id="provisional-itinerary-title">{provisionalText[locale].edit}</h3>
+        <p className="destination-provenance" role="note">{provisionalPlanLabel(provisionalDays)}</p>
         <p className="provisional-warning">{provisionalText[locale].warning}</p>
         <div className="saved-itinerary-days">
           {provisionalDays.map(day => <details className="itinerary-day provisional-day" key={day.day_number}
@@ -2100,7 +2128,7 @@ export function TravelerJourney({ locale, session, online, requirements, autoSta
               <label htmlFor={`provisional-name-${day.day_number}-${index}`}>{provisionalText[locale].name}</label>
               <input id={`provisional-name-${day.day_number}-${index}`} dir="auto" maxLength={160} value={stop.name}
                 onChange={event => editProvisionalStop(day.day_number, index, { name: event.target.value })} />
-              <small>{stop.role === 'traveler_provided' ? provisionalText[locale].traveler : provisionalText[locale].model}</small>
+              <small>{provisionalStopLabel(stop.role)}</small>
               <label htmlFor={`provisional-note-${day.day_number}-${index}`}>{provisionalText[locale].note}</label>
               <textarea id={`provisional-note-${day.day_number}-${index}`} dir="auto" maxLength={1000} value={stop.notes_by_locale?.[locale] ?? ''}
                 onChange={event => editProvisionalStop(day.day_number, index, { notes_by_locale: { ...stop.notes_by_locale, [locale]: event.target.value } })} />

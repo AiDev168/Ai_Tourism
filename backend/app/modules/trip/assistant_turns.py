@@ -42,6 +42,31 @@ class AssistantTurnRepository:
     def __init__(self, traveler: TravelerRepository) -> None:
         self.traveler = traveler
 
+    def has_completed_replay(
+        self, *, user_id: UUID, conversation_id: UUID, trip_id: UUID,
+        idempotency_key: str, content: str,
+        extracted_requirements: dict[str, Any] | None,
+    ) -> bool:
+        """Recognize an exact completed replay before any mutable planning gate.
+
+        A replay returns the original assistant result and must remain stable if
+        catalogue publication changes after that result was created.
+        """
+        fingerprint = json.dumps(
+            {'content': content, 'extracted': extracted_requirements},
+            ensure_ascii=False, sort_keys=True, separators=(',', ':'),
+        )
+        digest = hashlib.sha256(fingerprint.encode('utf-8')).digest()
+        with self.traveler.connection() as conn:
+            row = conn.execute(
+                """SELECT 1 FROM conversation.assistant_turns
+                   WHERE user_id=%s AND conversation_id=%s AND trip_id=%s
+                     AND idempotency_key=%s AND content_sha256=%s AND status='completed'
+                   LIMIT 1""",
+                (user_id, conversation_id, trip_id, idempotency_key, digest),
+            ).fetchone()
+        return row is not None
+
     def reserve(
         self, *, user_id: UUID, conversation_id: UUID, trip_id: UUID,
         idempotency_key: str, expected_version: int, content: str,

@@ -335,9 +335,10 @@ describe('persisted traveler journey', () => {
 
     const confirm = [...host.querySelectorAll('button')].find(button => button.textContent === journeyMessages['en-US'].confirmProfile)!;
     await act(async () => { confirm.click(); }); await settle();
-    // The safe, explicitly unverified day-by-day draft must be available
-    // immediately after profile review, without an extra catalogue click.
-    expect([...host.querySelectorAll('button')].some(button => button.textContent === 'Create an editable blank itinerary')).toBe(true);
+    // Unknown catalogue state is not treated as an empty result. The AI-only
+    // and blank manual actions appear only after the actual recommendation call.
+    expect([...host.querySelectorAll('button')].some(button => button.textContent === 'Create an editable blank itinerary')).toBe(false);
+    expect(host.textContent).not.toContain(journeyMessages['en-US'].recommendationEmpty);
     const recommendations = [...host.querySelectorAll('button')].find(button => button.textContent === journeyMessages['en-US'].findRecommendations)!;
     await act(async () => { recommendations.click(); }); await settle();
     expect(host.textContent).toContain(journeyMessages['en-US'].recommendationEmpty);
@@ -346,6 +347,7 @@ describe('persisted traveler journey', () => {
     const blankPlan = [...host.querySelectorAll('button')].find(button => button.textContent === 'Create an editable blank itinerary')!;
     expect(aiPlan).toBeTruthy();
     expect(blankPlan).toBeTruthy();
+    expect(host.textContent).toContain(journeyMessages['en-US'].provenanceModelPlan);
     await act(async () => { aiPlan.click(); }); await settle();
     const assistantCall = fetchMock.mock.calls.filter(call => String(call[0]).endsWith('/assistant-turns')).at(-1)!;
     const generationRequest = JSON.parse(String(assistantCall[1]?.body));
@@ -774,6 +776,8 @@ describe('persisted traveler journey', () => {
     await act(async () => { host.querySelector<HTMLButtonElement>('.journey-action')!.click(); }); await settle();
     const confirm = [...host.querySelectorAll('button')].find(button => button.textContent === journeyMessages['en-US'].confirmProfile)!;
     await act(async () => { confirm.click(); }); await settle();
+    const daysInput = host.querySelector<HTMLInputElement>('#journey-day-count')!;
+    expect(daysInput.value).toBe('10');
     const recommendations = [...host.querySelectorAll('button')].find(button => button.textContent === journeyMessages['en-US'].findRecommendations)!;
     await act(async () => { recommendations.click(); }); await settle();
     expect(host.querySelector('.evidence-card .location-reference')?.textContent).toContain(journeyMessages['en-US'].pointReference);
@@ -785,16 +789,14 @@ describe('persisted traveler journey', () => {
     expect(retrievalCitations.querySelectorAll('.retrieval-citation')).toHaveLength(1);
     expect(retrievalCitations.textContent).not.toContain('No Citation Destination');
 
-    const daysInput = host.querySelector<HTMLInputElement>('#journey-day-count')!;
-    expect(daysInput.value).toBe('10');
-    const create = [...host.querySelectorAll('button')].find(button => button.textContent === journeyMessages['en-US'].createItinerary)!;
-    await act(async () => { create.click(); }); await settle();
     const createCall = fetchMock.mock.calls.find(call => String(call[0]) === `/api/v1/trips/${trip.trip_id}/itineraries`)!;
     expect(JSON.parse(String((createCall[1] as RequestInit).body)).day_count).toBe(10);
     expect(host.textContent).toContain(journeyMessages['en-US'].itineraryPartial);
     expect(host.textContent).toContain(journeyMessages['en-US'].unplannedDay);
     expect(host.textContent).toContain(journeyMessages['en-US'].itineraryWarnings.stop_location_unknown);
     expect(host.textContent).toContain(journeyMessages['en-US'].itineraryWarnings.no_hours_or_routes_inferred);
+    expect(host.textContent).toContain(journeyMessages['en-US'].provenanceCataloguePlan);
+    expect(host.textContent).toContain(journeyMessages['en-US'].provenanceCatalogueStop);
     expect(host.querySelectorAll('.itinerary-day')).toHaveLength(10);
     expect(host.querySelectorAll('.unplanned-day')).toHaveLength(9);
     expect(host.querySelector('.saved-stop .location-reference')?.textContent).toContain(journeyMessages['en-US'].pointReference);

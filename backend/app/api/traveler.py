@@ -13,17 +13,17 @@ from app.core.config import Settings, get_settings
 from app.api.auth import require_authenticated_csrf
 from app.modules.catalog.repository import (
     CatalogueUnavailableError,
-    list_production_destination_sources,
-    list_production_destination_tags,
-    list_production_destinations,
 )
 from app.modules.catalog.schemas import ProductionDestinationItem
 from app.modules.identity.authorization import Principal, get_principal
 from app.modules.itinerary.service import generate_itinerary
 from app.modules.recommendation.contracts import EvidenceSource
 from app.modules.recommendation.contracts import RecommendationOutcome
-from app.modules.recommendation.service import recommend_trip
 from app.modules.recommendation.retrieval import StructuredDestinationMetadata
+from app.modules.recommendation.catalogue_decision import (
+    CataloguePlanner,
+    production_catalogue_bundle as _read_production_catalogue_bundle,
+)
 from app.modules.retrieval.contracts import RetrievalPort
 from app.modules.retrieval.owner_http import OwnerRagHttpAdapter
 from app.modules.retrieval.identity_mapping import PublishedClaimProjection
@@ -138,24 +138,8 @@ def production_catalogue_bundle(
     dict[str, list[EvidenceSource]],
     dict[str, StructuredDestinationMetadata],
 ]:
-    """Read only approved spatial candidates and their approved source view."""
-    candidates = list_production_destinations(settings)
-    if not candidates:
-        return [], {}, {}
-    destination_ids = [item.destination_id for item in candidates]
-    source_rows = list_production_destination_sources(
-        settings, destination_ids
-    )
-    sources = {
-        str(destination_id): [EvidenceSource.model_validate(source.model_dump()) for source in rows]
-        for destination_id, rows in source_rows.items()
-    }
-    tag_rows = list_production_destination_tags(settings, destination_ids)
-    metadata = {
-        destination_id: StructuredDestinationMetadata(tags=tags)
-        for destination_id, tags in tag_rows.items()
-    }
-    return candidates, sources, metadata
+    """Backward-compatible API dependency for the shared approved projection."""
+    return _read_production_catalogue_bundle(settings)
 
 
 def _error(status: int, code: str) -> JSONResponse:
@@ -432,25 +416,10 @@ def _recommendation_outcome(
     trip: dict,
     selected_destination_ids: list[str],
 ) -> tuple[Any, dict[str, ProductionDestinationItem]]:
-    candidates, all_evidence, metadata_by_destination = production_catalogue_bundle(settings)
-    by_id = {item.destination_id: item for item in candidates}
-    selected = list(selected_destination_ids)
-    # The structured retriever may expand an explicitly selected area to exact
-    # same-city published candidates; provide provenance for the full approved
-    # catalogue projection so each returned child is independently evidenced.
-    evidence_by_destination = all_evidence
-    requirements = dict(trip.get("confirmed_requirements") or {})
-    requirements["destination_ids"] = selected
-    outcome = recommend_trip(
-        requirements=requirements,
-        selected_destination_ids=selected,
-        catalogue=candidates,
-        evidence_by_destination=evidence_by_destination,
-        locale=trip["locale"],
-        metadata_by_destination=metadata_by_destination,
-        profile_version=trip["version"],
-    )
-    return outcome, by_id
+    decision = CataloguePlanner(
+        settings, bundle_loader=production_catalogue_bundle,
+    ).decide(trip, selected_destination_ids)
+    return decision.outcome, decision.destinations_by_id
 
 
 def _recommendation_response(

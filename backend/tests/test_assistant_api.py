@@ -12,6 +12,8 @@ import pytest
 from app.api.assistant import _candidate_profile, assistant_status, get_assistant_turn_repository, get_chat_gateway
 from app.api.auth import require_authenticated_csrf
 from app.api.traveler import get_traveler_repository
+from app.modules.catalog.repository import CatalogueUnavailableError
+from app.modules.recommendation.catalogue_decision import get_catalogue_planner
 from app.core.config import Settings, get_settings
 from app.modules.identity.authorization import Principal, get_principal
 from app.modules.integrations.chat_adapter import ChatReply
@@ -33,6 +35,10 @@ class FakeChatRepo:
         self.status = 'reserved'
         self.last = None
         self.finished = None
+        self.is_replay = False
+
+    def has_completed_replay(self, **kwargs):
+        return self.is_replay and self.status == 'completed'
 
     def reserve(self, **kwargs):
         self.calls += 1
@@ -102,7 +108,24 @@ class FakeGateway:
                          requirements={'duration_days': 3}, clarification='مقصد؟')
 
 
-def client(owner=OWNER, enabled=True):
+class FakeDecision:
+    def __init__(self, kind):
+        self.kind = kind
+
+
+class FakePlanner:
+    def __init__(self, kind='empty'):
+        self.kind = kind
+        self.calls = 0
+
+    def decide(self, trip, selected_ids):
+        self.calls += 1
+        if self.kind == 'unavailable':
+            raise CatalogueUnavailableError
+        return FakeDecision(self.kind)
+
+
+def client(owner=OWNER, enabled=True, catalogue_kind='empty'):
     repo, traveler, gateway = FakeChatRepo(), FakeTraveler(), FakeGateway()
     settings = Settings(_env_file=None, database_password='test', app_env='test',
                         internal_chat_enabled=enabled,
@@ -117,6 +140,8 @@ def client(owner=OWNER, enabled=True):
     app.dependency_overrides[get_settings] = lambda: settings
     app.dependency_overrides[get_assistant_turn_repository] = lambda: repo
     app.dependency_overrides[get_traveler_repository] = lambda: traveler
+    planner = FakePlanner(catalogue_kind)
+    app.dependency_overrides[get_catalogue_planner] = lambda: planner
     app.dependency_overrides[get_chat_gateway] = lambda: gateway
     return TestClient(app), repo, gateway
 
@@ -183,6 +208,19 @@ def test_authenticated_turn_persists_candidate_without_confirming_it():
 
 def test_model_provisional_itinerary_is_returned_and_replayed_without_provider_retry():
     c, repo, gateway = client()
+    traveler = c.app.dependency_overrides[get_traveler_repository]()
+    original_trip = traveler.trip
+
+    def confirmed_trip(user_id, trip_id):
+        value = original_trip(user_id, trip_id)
+        value['confirmed_requirements'] = {
+            'confirmation_source': 'traveler_reviewed',
+            'destinations': ['Shiraz'],
+            'duration_days': 3,
+        }
+        return value
+
+    traveler.trip = confirmed_trip
     itinerary = {
         'status': 'provisional_unverified',
         'days': [{'day_number': 1, 'stops': [{'name': 'Eram Garden', 'role': 'model_proposed'}]}],
@@ -202,19 +240,24 @@ def test_model_provisional_itinerary_is_returned_and_replayed_without_provider_r
 
     repo.result = result
     try:
-        first = c.post(f'/api/v1/conversations/{CONV}/assistant-turns', json=body())
+        planning_body = {**body(), 'provisional_itinerary_days': 3}
+        first = c.post(f'/api/v1/conversations/{CONV}/assistant-turns', json=planning_body)
         assert first.status_code == 200, first.text
         assert first.json()['provisional_itinerary'] == itinerary
         assert repo.finished['provisional_itinerary'] == itinerary
         assert first.json()['candidate_requirements']['original_text'] == body()['content']
         assert first.json()['extraction_path'] == 'llm'
+        planner = c.app.dependency_overrides[get_catalogue_planner]()
+        assert planner.calls == 1 and planner.kind == 'empty'
+        planner.kind = 'available'
         repo.status = 'completed'
         repo.is_replay = True
-        replay = c.post(f'/api/v1/conversations/{CONV}/assistant-turns', json=body())
+        replay = c.post(f'/api/v1/conversations/{CONV}/assistant-turns', json=planning_body)
         assert replay.status_code == 200, replay.text
         assert replay.json()['replayed'] is True
         assert replay.json()['provisional_itinerary'] == itinerary
         assert len(gateway.calls) == 1
+        assert planner.calls == 1
     finally:
         c.app.dependency_overrides.clear()
 
@@ -279,6 +322,69 @@ def test_provisional_generation_uses_confirmed_profile_and_exact_day_count(day_c
         assert f'"duration_days": {day_count}' in gateway.calls[0].reviewed_profile
         # Planning returns the saved requirements snapshot, not a new extraction.
         assert result.json()["candidate_requirements"]["original_text"] == saved_profile["original_text"]
+    finally:
+        c.app.dependency_overrides.clear()
+
+
+@pytest.mark.parametrize(
+    ('catalogue_kind', 'status_code', 'error_code'),
+    [
+        ('available', 409, 'catalogue_recommendations_available'),
+        ('needs_confirmation', 409, 'trip_profile_needs_confirmation'),
+        ('unavailable', 503, 'catalogue_unavailable'),
+    ],
+)
+def test_provisional_generation_is_rejected_before_quota_or_provider_when_not_checked_empty(
+    catalogue_kind, status_code, error_code,
+):
+    c, repo, gateway = client(catalogue_kind=catalogue_kind)
+    traveler = c.app.dependency_overrides[get_traveler_repository]()
+    original_trip = traveler.trip
+
+    def confirmed_trip(user_id, trip_id):
+        value = original_trip(user_id, trip_id)
+        value['confirmed_requirements'] = {
+            'confirmation_source': 'traveler_reviewed',
+            'destinations': ['Shiraz'],
+            'duration_days': 3,
+        }
+        value['destination_ids'] = ['19']
+        return value
+
+    traveler.trip = confirmed_trip
+    payload = {**body(), 'provisional_itinerary_days': 3}
+    try:
+        result = c.post(f'/api/v1/conversations/{CONV}/assistant-turns', json=payload)
+        assert result.status_code == status_code, result.text
+        assert result.json()['error']['code'] == error_code
+        assert repo.calls == 0
+        assert gateway.calls == []
+    finally:
+        c.app.dependency_overrides.clear()
+
+
+def test_explicit_provisional_generation_is_allowed_after_successful_empty_catalogue_check():
+    c, repo, gateway = client(catalogue_kind='empty')
+    traveler = c.app.dependency_overrides[get_traveler_repository]()
+    original_trip = traveler.trip
+
+    def confirmed_trip(user_id, trip_id):
+        value = original_trip(user_id, trip_id)
+        value['confirmed_requirements'] = {
+            'confirmation_source': 'traveler_reviewed',
+            'destinations': ['Unpublished elsewhere'],
+            'duration_days': 3,
+        }
+        return value
+
+    traveler.trip = confirmed_trip
+    try:
+        result = c.post(
+            f'/api/v1/conversations/{CONV}/assistant-turns',
+            json={**body(), 'provisional_itinerary_days': 3},
+        )
+        assert result.status_code == 200, result.text
+        assert repo.calls == 1 and len(gateway.calls) == 1
     finally:
         c.app.dependency_overrides.clear()
 

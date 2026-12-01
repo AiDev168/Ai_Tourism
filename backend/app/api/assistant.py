@@ -20,6 +20,8 @@ from app.api.auth import require_authenticated_csrf
 from app.api.traveler import get_traveler_repository
 from app.core.config import Settings, get_settings
 from app.modules.identity.authorization import Principal, get_principal
+from app.modules.catalog.repository import CatalogueUnavailableError
+from app.modules.recommendation.catalogue_decision import CataloguePlanner, get_catalogue_planner
 from app.modules.integrations.ai_gateway import AiProviderGateway
 from app.modules.integrations.chat_adapter import (
     ChatRequest, ChatReply, ProvisionalItinerary, make_chat_adapter, make_chat_gateway,
@@ -618,6 +620,7 @@ async def assistant_turn(
     settings: Annotated[Settings, Depends(get_settings)],
     repository: Annotated[AssistantTurnRepository, Depends(get_assistant_turn_repository)],
     traveler: Annotated[TravelerRepository, Depends(get_traveler_repository)],
+    catalogue_planner: Annotated[CataloguePlanner, Depends(get_catalogue_planner)],
     gateway: Annotated[AiProviderGateway[ChatRequest, ChatReply], Depends(get_chat_gateway)],
 ):
     response.headers['Cache-Control'] = 'no-store'
@@ -626,20 +629,53 @@ async def assistant_turn(
         return _error(503, 'assistant_unavailable')
     confirmed_trip = None
     if body.provisional_itinerary_days is not None:
-        try:
-            confirmed_trip = await run_in_threadpool(
-                traveler.trip, principal.user_id, body.trip_id,
-            )
-        except Exception:
-            return _error(503, 'assistant_unavailable')
-        confirmed = confirmed_trip.get('confirmed_requirements', {}) if confirmed_trip else {}
-        duration = confirmed.get('duration_days') if isinstance(confirmed, dict) else None
-        destinations = confirmed.get('destinations') if isinstance(confirmed, dict) else None
-        if (not isinstance(confirmed, dict)
-                or confirmed.get('confirmation_source') != 'traveler_reviewed'
-                or duration != body.provisional_itinerary_days
-                or not isinstance(destinations, list) or not destinations):
-            return _error(409, 'trip_profile_not_ready_for_itinerary')
+        # An exact completed idempotent replay returns its original result even
+        # if catalogue publication changed after that completed generation.
+        # It never invokes a provider or reserves a second quota unit.
+        completed_replay = False
+        replay_check = getattr(repository, 'has_completed_replay', None)
+        if callable(replay_check):
+            try:
+                completed_replay = await run_in_threadpool(
+                    replay_check,
+                    user_id=principal.user_id,
+                    conversation_id=conversation_id,
+                    trip_id=body.trip_id,
+                    idempotency_key=body.idempotency_key,
+                    content=body.content,
+                    extracted_requirements=body.extracted_requirements,
+                )
+            except Exception:
+                return _error(503, 'assistant_unavailable')
+        if not completed_replay:
+            try:
+                confirmed_trip = await run_in_threadpool(
+                    traveler.trip, principal.user_id, body.trip_id,
+                )
+            except Exception:
+                return _error(503, 'assistant_unavailable')
+            confirmed = confirmed_trip.get('confirmed_requirements', {}) if confirmed_trip else {}
+            duration = confirmed.get('duration_days') if isinstance(confirmed, dict) else None
+            destinations = confirmed.get('destinations') if isinstance(confirmed, dict) else None
+            if (not isinstance(confirmed, dict)
+                    or confirmed.get('confirmation_source') != 'traveler_reviewed'
+                    or duration != body.provisional_itinerary_days
+                    or not isinstance(destinations, list) or not destinations):
+                return _error(409, 'trip_profile_not_ready_for_itinerary')
+            try:
+                decision = await run_in_threadpool(
+                    catalogue_planner.decide, confirmed_trip,
+                    confirmed_trip.get('destination_ids') or [],
+                )
+            except CatalogueUnavailableError:
+                return _error(503, 'catalogue_unavailable')
+            except Exception:
+                logger.warning('assistant.turn.failed phase=catalogue_eligibility error_type=unavailable')
+                return _error(503, 'catalogue_unavailable')
+            if decision.kind == 'available':
+                return _error(409, 'catalogue_recommendations_available')
+            if decision.kind == 'needs_confirmation':
+                return _error(409, 'trip_profile_needs_confirmation')
     try:
         reservation = await run_in_threadpool(
             repository.reserve,

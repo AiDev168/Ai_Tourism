@@ -1383,15 +1383,57 @@ async function runNationalCatalogueAcceptance(browser, api, audit, artifactRoot)
     const privateInboxProbe = await requestBrowserJson(page,
       `/api/v1/partners/organizations/${organization}/requests`, 'GET', undefined, undefined, trace);
     if (privateInboxProbe.items.length !== 0) throw new Error('traveler_without_company_membership_saw_inbox');
-    const recommendation = await requestBrowserJson(page, `/api/v1/trips/${trip.trip_id}/recommendations`, 'POST', currentIdentity.csrfToken,
-      { selected_destination_ids: [String(selected.destination_id)] }, trace);
-    if (recommendation.status !== 'available' || !recommendation.items.some(item => item.destination_id === String(selected.destination_id)
-        && item.evidence?.some(source => source.source_url?.startsWith('https://')))) {
+    // Exercise the product's single catalogue-first action in the real traveler
+    // workspace. This must request the published recommendation first and then
+    // create the itinerary from that returned request/version snapshot.
+    const historyRefresh = page.waitForResponse(response => new URL(response.url()).pathname === '/api/v1/conversations'
+      && response.request().method() === 'GET');
+    await page.locator('.trip-history-heading button').click();
+    await historyRefresh;
+    await page.locator(`.history-trip[data-trip-id="${trip.trip_id}"] > button`).first().click();
+    await page.locator('.recommendation-controls').waitFor({ state: 'visible' });
+    const recommendationPending = page.waitForResponse(response => new URL(response.url()).pathname
+      === `/api/v1/trips/${trip.trip_id}/recommendations` && response.request().method() === 'POST');
+    const itineraryPending = page.waitForResponse(response => new URL(response.url()).pathname
+      === `/api/v1/trips/${trip.trip_id}/itineraries` && response.request().method() === 'POST');
+    const assistantCallsBeforeCataloguePlan = await checkedControl(api.controlPort, api.controlToken,
+      { action: 'assistant_call_count' });
+    await page.locator('.itinerary-generate-action').click();
+    const recommendationResponse = await recommendationPending;
+    const recommendation = await recommendationResponse.json();
+    if (recommendationResponse.status() !== 201 || recommendation.status !== 'available'
+        || !recommendation.items.some(item => item.destination_id === String(selected.destination_id)
+          && item.evidence?.some(source => source.source_url?.startsWith('https://')))) {
       const matching = recommendation.items?.find(item => item.destination_id === String(selected.destination_id));
-      throw new Error(`traveler_archive_backed_recommendation_missing_${String(recommendation.status)}_${String(recommendation.reason_code ?? 'no_reason')}_${matching?.evidence?.length ?? 0}`);
+      throw new Error(`traveler_archive_backed_recommendation_missing_${recommendationResponse.status()}_${String(recommendation.status)}_${matching?.evidence?.length ?? 0}`);
     }
-    const itinerary = await requestBrowserJson(page, `/api/v1/trips/${trip.trip_id}/itineraries`, 'POST', currentIdentity.csrfToken,
-      { recommendation_request_id: recommendation.recommendation_request_id, day_count: 2, locale: 'en-US' }, trace);
+    const itineraryResponse = await itineraryPending;
+    if (itineraryResponse.status() !== 201) throw new Error(`traveler_catalogue_first_ui_itinerary_failed_${itineraryResponse.status()}`);
+    const itinerary = await itineraryResponse.json();
+    const assistantCallsAfterCataloguePlan = await checkedControl(api.controlPort, api.controlToken,
+      { action: 'assistant_call_count' });
+    if (assistantCallsAfterCataloguePlan.count !== assistantCallsBeforeCataloguePlan.count) {
+      throw new Error('catalogue_planning_invoked_ai_only_itinerary_generator');
+    }
+    await page.locator('.saved-itinerary').waitFor({ state: 'visible' });
+    const cataloguePlanLabel = await page.locator('.saved-itinerary .destination-provenance').first().textContent();
+    if (!cataloguePlanLabel?.includes('published Rahgard database')) {
+      throw new Error(`catalogue_plan_provenance_label_missing_${String(cataloguePlanLabel ?? 'empty').replace(/[^A-Za-z0-9 _.-]/g, '_').slice(0, 100)}`);
+    }
+    if (!(await page.locator('.saved-stop .destination-provenance').first().textContent())
+      ?.includes('Published Rahgard catalogue destination')) throw new Error('catalogue_stop_provenance_label_missing');
+    const bypassResponse = await browserApi(page, `/api/v1/conversations/${started.conversation.conversation_id}/assistant-turns`,
+      'POST', currentIdentity.csrfToken, {
+        trip_id: trip.trip_id, content: 'Generate an AI-only itinerary directly.',
+        idempotency_key: randomUUID(), expected_version: confirmed.version,
+        provisional_itinerary_days: 2, extracted_requirements: {},
+      });
+    const callsBeforeBypass = assistantCallsAfterCataloguePlan.count;
+    const callsAfterBypass = await checkedControl(api.controlPort, api.controlToken, { action: 'assistant_call_count' });
+    if (bypassResponse.status !== 409 || bypassResponse.payload?.error?.code !== 'catalogue_recommendations_available'
+        || callsAfterBypass.count !== callsBeforeBypass) {
+      throw new Error(`direct_ai_itinerary_bypass_not_rejected_${bypassResponse.status}_${bypassResponse.payload?.error?.code ?? 'no_code'}`);
+    }
     if (!itinerary.itinerary_id || itinerary.stops.length !== 1) throw new Error('traveler_archive_itinerary_not_created');
     const secondRead = await requestBrowserJson(page, `/api/v1/itineraries/${itinerary.itinerary_id}`, 'GET', undefined, undefined, trace);
     if (secondRead.stops.length !== 1 || secondRead.trip_id !== trip.trip_id) throw new Error('traveler_itinerary_initial_read_mismatch');
@@ -1643,11 +1685,155 @@ async function runNationalCatalogueAcceptance(browser, api, audit, artifactRoot)
         || reopenedTrip.confirmed_requirements?.field_provenance?.duration_days !== 'llm'
         || reopenedTrip.confirmed_requirements?.weather_preferences?.[0] !== 'mild'
         || reopenedItinerary.stops[0].destination_id !== String(selected.destination_id)) throw new Error('traveler_itinerary_not_reopened_after_auth');
+    await page.goto(webOrigin, { waitUntil: 'domcontentloaded' });
+    await page.locator('.auth-signed-in').waitFor({ state: 'visible' });
+    const reopenHistory = page.waitForResponse(response => new URL(response.url()).pathname === '/api/v1/conversations'
+      && response.request().method() === 'GET');
+    await page.locator('.trip-history-heading button').click();
+    await reopenHistory;
+    await page.locator(`.history-trip[data-trip-id="${trip.trip_id}"] > button`).first().click();
+    await page.locator('.saved-itinerary').waitFor({ state: 'visible' });
+    const reopenedPlanLabel = await page.locator('.saved-itinerary .destination-provenance').first().textContent();
+    const reopenedStopLabel = await page.locator('.saved-stop .destination-provenance').first().textContent();
+    if (!reopenedPlanLabel?.includes('published Rahgard database')
+        || !reopenedStopLabel?.includes('Published Rahgard catalogue destination')) {
+      throw new Error('catalogue_provenance_not_preserved_after_reauthentication');
+    }
+    const provenanceDir = resolve(artifactRoot, 'national-catalogue');
+    await page.setViewportSize({ width: 390, height: 844 });
+    await captureWithoutAccountIdentifier(page, resolve(provenanceDir, 'traveler-catalogue-itinerary-390.png'), { fullPage: true });
+    await page.setViewportSize({ width: 1440, height: 1000 });
+    await captureWithoutAccountIdentifier(page, resolve(provenanceDir, 'traveler-catalogue-itinerary-1440.png'), { fullPage: true });
     await captureWithoutAccountIdentifier(page, resolve(operatorDir, 'traveler-archive-itinerary-reopened.png'), { fullPage: true });
     travelerSummary = { searchResults: foundPlace.length, destinationKey, tripId: trip.trip_id,
       conversationId: started.conversation.conversation_id, durationDays: reopenedTrip.duration_days,
       recommendationOutcome: recommendation.status, itineraryId: revisedItinerary.itinerary_id,
-      persistedStops: reopenedItinerary.stops.length, reopenedAfterNewAuthentication: true };
+      persistedStops: reopenedItinerary.stops.length, reopenedAfterNewAuthentication: true,
+      generatedThroughTravelerUi: true, publishedPlanLabel: true, publishedStopLabel: true,
+      directAiBypassStatus: bypassResponse.status, directAiBypassCode: bypassResponse.payload?.error?.code,
+      assistantCallsBeforeCataloguePlanning: assistantCallsBeforeCataloguePlan.count,
+      assistantCallsAfterCataloguePlanningAndRejectedBypass: callsAfterBypass.count };
+
+    // A nonempty national catalogue may still have no relevant destination.
+    // Verify that this distinct, checked-empty result offers explicit AI-only
+    // planning and that the simulated provider result persists as unverified.
+    const fallbackStart = await requestBrowserJson(page,
+      `/api/v1/conversations/${started.conversation.conversation_id}/trips`, 'POST', currentIdentity.csrfToken, {
+        locale: 'en-US', request_text: 'Two days to the Unlisted Test Destination ZZZ.',
+        traveler_timezone: 'Asia/Tehran', traveler_reference_date: '2026-11-16', idempotency_key: randomUUID(),
+      }, trace);
+    const fallbackTrip = fallbackStart.trip;
+    if (!fallbackTrip?.trip_id) throw new Error('isolated_fallback_trip_not_persisted');
+    const confirmedFallback = await requestBrowserJson(page, `/api/v1/trips/${fallbackTrip.trip_id}`,
+      'PATCH', currentIdentity.csrfToken, {
+        expected_version: fallbackTrip.version,
+        confirmed_requirements: {
+          confirmation_source: 'traveler_reviewed',
+          destinations: ['Unlisted Test Destination ZZZ'], duration_days: 2,
+          origin: 'Mashhad', traveler_count: 1, constraints: [], accessibility: [],
+        },
+        destination_ids: [],
+        requirement_consent: {
+          contract_version: 'recommendation-consent-v1', field_decisions: {}, advisory_acknowledged_fields: [],
+        },
+      }, trace);
+    if (confirmedFallback.confirmed_requirements?.confirmation_source !== 'traveler_reviewed') {
+      throw new Error('isolated_fallback_profile_confirmation_not_persisted');
+    }
+    const fallbackHistory = page.waitForResponse(response => new URL(response.url()).pathname === '/api/v1/conversations'
+      && response.request().method() === 'GET');
+    await page.locator('.trip-history-heading button').click();
+    await fallbackHistory;
+    await page.locator(`.history-trip[data-trip-id="${fallbackTrip.trip_id}"] > button`).first().click();
+    await page.locator('.recommendation-controls').waitFor({ state: 'visible' });
+    const fallbackRecommendationWait = page.waitForResponse(response => new URL(response.url()).pathname
+      === `/api/v1/trips/${fallbackTrip.trip_id}/recommendations` && response.request().method() === 'POST');
+    await page.locator('.itinerary-generate-action').click();
+    const fallbackRecommendationResponse = await fallbackRecommendationWait;
+    const fallbackRecommendation = await fallbackRecommendationResponse.json();
+    if (fallbackRecommendationResponse.status() !== 201 || fallbackRecommendation.status !== 'empty'
+        || fallbackRecommendation.reason_code !== 'no_relevant_published_destination') {
+      throw new Error(`unrelated_published_catalogue_not_checked_empty_${fallbackRecommendationResponse.status()}_${fallbackRecommendation.status}_${fallbackRecommendation.reason_code}`);
+    }
+    const generateFallback = page.locator('#generate-provisional-itinerary');
+    await generateFallback.waitFor({ state: 'visible' });
+    const assistantCallsBeforeFallback = await checkedControl(api.controlPort, api.controlToken,
+      { action: 'assistant_call_count' });
+    const fallbackTurnWait = page.waitForResponse(response => new URL(response.url()).pathname
+      === `/api/v1/conversations/${started.conversation.conversation_id}/assistant-turns`
+      && response.request().method() === 'POST');
+    await generateFallback.click();
+    const fallbackTurnResponse = await fallbackTurnWait;
+    if (fallbackTurnResponse.status() !== 200) throw new Error(`explicit_ai_fallback_failed_${fallbackTurnResponse.status()}`);
+    const fallbackTurn = await fallbackTurnResponse.json();
+    if (fallbackTurn.provisional_itinerary?.status !== 'provisional_unverified'
+        || fallbackTurn.provisional_itinerary.days.length !== 2
+        || fallbackTurn.provisional_itinerary.days.some(day => day.stops.some(stop => stop.role !== 'model_proposed'))) {
+      throw new Error('simulated_fallback_response_not_strict_unverified_itinerary');
+    }
+    const fallbackProfileAfterGeneration = await requestBrowserJson(page,
+      `/api/v1/trips/${fallbackTrip.trip_id}`, 'GET', undefined, undefined, trace);
+    if (fallbackProfileAfterGeneration.confirmed_requirements?.destinations?.[0] !== 'Unlisted Test Destination ZZZ'
+        || fallbackProfileAfterGeneration.confirmed_requirements?.duration_days !== 2
+        || fallbackProfileAfterGeneration.confirmed_requirements?.confirmation_source !== 'traveler_reviewed') {
+      throw new Error('provisional_generation_changed_confirmed_trip_requirements');
+    }
+    const assistantCallsAfterFallback = await checkedControl(api.controlPort, api.controlToken,
+      { action: 'assistant_call_count' });
+    if (assistantCallsAfterFallback.count !== assistantCallsBeforeFallback.count + 1) {
+      throw new Error('explicit_fallback_did_not_make_exactly_one_simulated_provider_call');
+    }
+    await page.locator('.provisional-plan-card').waitFor({ state: 'visible' });
+    if (!(await page.locator('.provisional-plan-card .destination-provenance').textContent())
+      ?.includes('Provisional plan from AI model knowledge; unverified')
+        || !(await page.locator('.provisional-plan-preview li small').first().textContent())
+          ?.includes('AI-generated suggestion — unverified')) {
+      throw new Error('ai_fallback_provenance_labels_missing_before_save');
+    }
+    const provisionalSaveWait = page.waitForResponse(response => new URL(response.url()).pathname
+      === `/api/v1/trips/${fallbackTrip.trip_id}/provisional-itineraries` && response.request().method() === 'POST');
+    await page.locator('#save-provisional-itinerary').click();
+    const provisionalSaveResponse = await provisionalSaveWait;
+    if (provisionalSaveResponse.status() !== 201) throw new Error('simulated_unverified_itinerary_save_failed');
+    const savedFallback = await provisionalSaveResponse.json();
+    if (savedFallback.status !== 'provisional_unverified' || savedFallback.days.length !== 2
+        || savedFallback.days.some(day => day.stops.some(stop => stop.role !== 'model_proposed'))) {
+      throw new Error('simulated_unverified_itinerary_persistence_shape_invalid');
+    }
+    await page.locator('.provisional-itinerary').waitFor({ state: 'visible' });
+    await page.locator('.auth-signed-in button').first().click();
+    await page.locator('.auth-entry > button').first().waitFor({ state: 'visible' });
+    currentIdentity = await signIn(page, api.controlPort, api.controlToken, travelerPhone);
+    await page.goto(webOrigin, { waitUntil: 'domcontentloaded' });
+    const fallbackReopenHistory = page.waitForResponse(response => new URL(response.url()).pathname === '/api/v1/conversations'
+      && response.request().method() === 'GET');
+    await page.locator('.trip-history-heading button').click();
+    await fallbackReopenHistory;
+    await page.locator(`.history-trip[data-trip-id="${fallbackTrip.trip_id}"] > button`).first().click();
+    await page.locator('.provisional-itinerary').waitFor({ state: 'visible' });
+    const reopenedFallback = await requestBrowserJson(page,
+      `/api/v1/trips/${fallbackTrip.trip_id}/provisional-itineraries`, 'GET', undefined, undefined, trace);
+    if (reopenedFallback.provisional_itinerary_id !== savedFallback.provisional_itinerary_id
+        || reopenedFallback.days.length !== 2 || reopenedFallback.days.some(day =>
+          day.stops.some(stop => stop.role !== 'model_proposed'))) {
+      throw new Error('unverified_itinerary_not_reopened_after_reauthentication');
+    }
+    if (!(await page.locator('.provisional-itinerary .destination-provenance').textContent())
+      ?.includes('Provisional plan from AI model knowledge; unverified')
+        || !(await page.locator('.provisional-stop small').first().textContent())
+          ?.includes('AI-generated suggestion — unverified')) {
+      throw new Error('ai_fallback_provenance_labels_not_preserved_after_reauthentication');
+    }
+    await page.setViewportSize({ width: 390, height: 844 });
+    await captureWithoutAccountIdentifier(page, resolve(provenanceDir, 'traveler-ai-fallback-390.png'), { fullPage: true });
+    await page.setViewportSize({ width: 1440, height: 1000 });
+    await captureWithoutAccountIdentifier(page, resolve(provenanceDir, 'traveler-ai-fallback-1440.png'), { fullPage: true });
+    travelerSummary.aiFallback = {
+      catalogueOutcome: fallbackRecommendation.reason_code,
+      generated: true, status: savedFallback.status, persistedAndReopened: true,
+      provider: 'guarded simulated in-process gateway; no external model call',
+      simulatedInvocations: assistantCallsAfterFallback.count - assistantCallsBeforeFallback.count,
+    };
 
     const counts = await checkedControl(api.controlPort, api.controlToken, { action: 'national_catalogue_counts' });
     if (counts.unpublished_leads - baselineCounts.unpublished_leads !== 533
@@ -3992,6 +4178,10 @@ async function main() {
         screenshots: [
           'national-catalogue/operator-candidate-review.png',
           'national-catalogue/partner-workspace-persisted.png',
+          'national-catalogue/traveler-catalogue-itinerary-390.png',
+          'national-catalogue/traveler-catalogue-itinerary-1440.png',
+          'national-catalogue/traveler-ai-fallback-390.png',
+          'national-catalogue/traveler-ai-fallback-1440.png',
           'national-catalogue/traveler-archive-itinerary-reopened.png',
           ...journeys.partnerUiMatrix.map(item => item.screenshot),
         ],

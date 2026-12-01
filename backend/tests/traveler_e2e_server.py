@@ -787,10 +787,36 @@ def main() -> None:
                 "en-US": "Simulated suggestion: a two-day trip to Shiraz. Review it first.",
                 "ar": "\u0627\u0642\u062a\u0631\u0627\u062d \u062a\u062c\u0631\u064a\u0628\u064a: \u0631\u062d\u0644\u0629 \u0644\u0645\u062f\u0629 \u064a\u0648\u0645\u064a\u0646 \u0625\u0644\u0649 Shiraz. \u0631\u0627\u062c\u0639\u0647\u0627 \u0623\u0648\u0644\u0627.",
             }
+            provisional_itinerary = None
+            reply_text = replies[request.locale]
+            requirement_hints = {"destination": destination, "duration_days": 2}
+            requirement_evidence = {"destination": destination, "duration_days": duration_quote}
+            if request.provisional_itinerary_days is not None:
+                # This is deliberately synthetic provider output for the
+                # disposable integration harness. It exercises the real
+                # response validation and PostgreSQL persistence path without
+                # claiming live model inference or asserting real places.
+                reply_text = "Isolated simulated provider output; no destination facts were checked."
+                requirement_hints = {}
+                requirement_evidence = {}
+                provisional_itinerary = {
+                    "status": "provisional_unverified",
+                    "days": [
+                        {
+                            "day_number": day,
+                            "stops": [{
+                                "name": f"Isolated simulated unverified stop {day}",
+                                "role": "model_proposed",
+                            }],
+                        }
+                        for day in range(1, request.provisional_itinerary_days + 1)
+                    ],
+                }
             return ChatReply(
-                reply=replies[request.locale],
-                requirements={"destination": destination, "duration_days": 2},
-                requirement_evidence={"destination": destination, "duration_days": duration_quote},
+                reply=reply_text,
+                requirements=requirement_hints,
+                requirement_evidence=requirement_evidence,
+                provisional_itinerary=provisional_itinerary,
             )
 
     class CountingChatGateway:
