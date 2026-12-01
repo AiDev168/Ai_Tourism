@@ -106,6 +106,32 @@ class ProvisionalItinerary(BaseModel):
         return days
 
 
+def _normalize_provider_itinerary(value: object, expected_days: int | None) -> object:
+    """Normalize the server model's observed per-day shape into the strict contract.
+
+    The approved OpenAI-compatible model returns complete day proposals as a
+    list of ``{day, role, status, stop}`` records. Accept only that exact,
+    complete shape and map its existing model-proposed fields; all other
+    responses continue through the strict Pydantic validation unchanged.
+    """
+    if not isinstance(value, list) or expected_days is None or len(value) != expected_days:
+        return value
+    normalized_days: list[dict[str, object]] = []
+    required_keys = {"day", "role", "status", "stop"}
+    for expected_number, item in enumerate(value, start=1):
+        if (not isinstance(item, dict) or set(item) != required_keys
+                or type(item.get("day")) is not int or item["day"] != expected_number
+                or item.get("role") != "model_proposed"
+                or item.get("status") != "provisional_unverified"
+                or not isinstance(item.get("stop"), str)):
+            return value
+        normalized_days.append({
+            "day_number": item["day"],
+            "stops": [{"name": item["stop"], "role": item["role"]}],
+        })
+    return {"status": "provisional_unverified", "days": normalized_days}
+
+
 class ChatReply(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
     reply: str = Field(min_length=1, max_length=2000)
@@ -301,7 +327,9 @@ def _parse_provider_content(
             raise InvalidItineraryContract() if expected_itinerary_days is not None else InvalidChatContract()
         if "provisional_itinerary" in parsed:
             try:
-                ProvisionalItinerary.model_validate(parsed["provisional_itinerary"])
+                ProvisionalItinerary.model_validate(_normalize_provider_itinerary(
+                    parsed["provisional_itinerary"], expected_itinerary_days
+                ))
             except ValidationError as error:
                 # A bad optional proposal must not discard a valid chat turn or
                 # its independently validated requirement extraction. Record
@@ -367,7 +395,10 @@ def _parse_provider_content(
         proposed_itinerary = candidate.get("provisional_itinerary")
         if expected_itinerary_days is not None:
             try:
-                itinerary = ProvisionalItinerary.model_validate(proposed_itinerary)
+                normalized_itinerary = _normalize_provider_itinerary(
+                    proposed_itinerary, expected_itinerary_days
+                )
+                itinerary = ProvisionalItinerary.model_validate(normalized_itinerary)
             except ValidationError:
                 raise InvalidItineraryContract() from None
             if [day.day_number for day in itinerary.days] != list(

@@ -473,6 +473,51 @@ def test_requested_provisional_itinerary_requires_complete_sequential_days(day_c
     )
 
 
+def test_requested_provisional_itinerary_normalizes_the_server_model_day_record_shape():
+    content = json.dumps({
+        "reply": "This is an unverified draft.",
+        "provisional_itinerary": [
+            {"day": 1, "role": "model_proposed", "status": "provisional_unverified",
+             "stop": "Suggested garden"},
+            {"day": 2, "role": "model_proposed", "status": "provisional_unverified",
+             "stop": "Suggested historic site"},
+        ],
+    })
+
+    result = _parse_provider_content(content, expected_itinerary_days=2)
+
+    assert result.provisional_itinerary is not None
+    assert result.provisional_itinerary.status == "provisional_unverified"
+    assert [day.day_number for day in result.provisional_itinerary.days] == [1, 2]
+    assert [day.stops[0].name for day in result.provisional_itinerary.days] == [
+        "Suggested garden", "Suggested historic site",
+    ]
+    assert all(day.stops[0].role == "model_proposed" for day in result.provisional_itinerary.days)
+
+
+@pytest.mark.parametrize("proposal", [
+    [{"day": 1, "role": "model_proposed", "status": "provisional_unverified", "stop": "One"}],
+    [
+        {"day": 1, "role": "model_proposed", "status": "provisional_unverified", "stop": "One"},
+        {"day": 3, "role": "model_proposed", "status": "provisional_unverified", "stop": "Three"},
+    ],
+    [
+        {"day": 1, "role": "model_proposed", "status": "verified", "stop": "One"},
+        {"day": 2, "role": "model_proposed", "status": "provisional_unverified", "stop": "Two"},
+    ],
+    [
+        {"day": 1, "role": "model_proposed", "status": "provisional_unverified", "stop": "One",
+         "opening_hours": "invented"},
+        {"day": 2, "role": "model_proposed", "status": "provisional_unverified", "stop": "Two"},
+    ],
+])
+def test_requested_provisional_itinerary_rejects_malformed_server_model_day_records(proposal):
+    content = json.dumps({"reply": "Draft", "provisional_itinerary": proposal})
+
+    with pytest.raises(AiCapabilityUnavailable):
+        _parse_provider_content(content, expected_itinerary_days=2)
+
+
 def test_requested_provisional_itinerary_rejects_missing_days_and_prose():
     content = json.dumps({
         "reply": "Here is an incomplete draft.",
