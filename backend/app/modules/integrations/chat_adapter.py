@@ -325,6 +325,20 @@ def _parse_provider_content(
             raise InvalidChatContract() from None
         if not isinstance(parsed, dict):
             raise InvalidItineraryContract() if expected_itinerary_days is not None else InvalidChatContract()
+        # A previous server-model response used a flat, incompatible shape
+        # (origin/destination/etc. beside reply). Treat schema drift as a
+        # failed extraction so the bounded regeneration runs; never report it
+        # as a successful provider turn with silently empty requirements.
+        flat_requirement_fields = set(parsed).intersection(_CHAT_REQUIREMENT_FIELDS)
+        if (
+            expected_itinerary_days is None
+            and flat_requirement_fields
+        ):
+            logger.warning(
+                "chat.response.schema_mismatch shape=flat field_count=%s",
+                len(flat_requirement_fields),
+            )
+            raise InvalidChatContract()
         if "provisional_itinerary" in parsed:
             try:
                 ProvisionalItinerary.model_validate(_normalize_provider_itinerary(

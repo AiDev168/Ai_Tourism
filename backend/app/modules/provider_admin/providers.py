@@ -91,6 +91,8 @@ Field meanings:
 - travel_start and travel_end are a pair of explicit Gregorian ISO dates only. Do not convert Jalali dates or infer an end date from duration.
 
 Preserve all explicit facts in the message, including facts embedded in conversational or informal phrasing. If a correction is stated in the latest message, extract the corrected value and quote the correction phrase. Ask a concise clarification only for genuinely missing or ambiguous information. Any itinerary must contain only proposed stop names, use role=model_proposed, and be marked provisional_unverified; never claim hours, prices, accessibility, routes, or other unverified facts.
+
+Output shape is mandatory: return a single JSON object with exactly these top-level keys: reply, requirements, requirement_evidence, ambiguous_requirements, clarification. Put every extracted value inside requirements and the matching exact quote inside requirement_evidence. Do not put fields such as origin, destination, duration_days, or itinerary at the top level. Example shape (all nulls mean unknown): {"reply":"...","requirements":{"origin":null,"destination":null,"duration_days":null,"traveler_count":null,"budget_text":null,"interest":null,"soft_preference":null,"relative_start_date":null,"travel_start":null,"travel_end":null,"hard_constraint":null,"accessibility":null,"travel_difficulty":null,"weather_preference":null,"local_cuisine":null},"requirement_evidence":{},"ambiguous_requirements":{},"clarification":null}. Replace null only with a value explicitly supported by the current message and its exact evidence quote.
 """.strip()
 
 class EmbeddingRequest(BaseModel):
@@ -437,7 +439,17 @@ class OpenAiCompatibleProviderAdapter:
             "messages": messages,
             "stream": False,
         }
-        if self.config.provider_kind == "lm_studio":
+        # LM Studio and the explicitly approved Hinaa vLLM endpoint support the
+        # OpenAI JSON Schema response format. GapGPT retains its existing
+        # prompt-only contract until its structured-output behavior is verified.
+        structured_schema_supported = (
+            self.config.provider_kind == "lm_studio"
+            or (
+                self.config.provider_kind == "openai_compatible"
+                and urlsplit(self.base_url).hostname == "llm.hinaa.ir"
+            )
+        )
+        if structured_schema_supported:
             body["response_format"] = (
                 _lm_studio_itinerary_response_format(request.provisional_itinerary_days)
                 if request.provisional_itinerary_days is not None

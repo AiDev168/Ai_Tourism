@@ -72,6 +72,68 @@ def test_hinaa_requires_exact_https_service_endpoint_and_key():
     ) == "https://llm.hinaa.ir/v1"
 
 
+def test_hinaa_chat_requests_json_schema_and_regenerates_flat_schema_drift():
+    calls = []
+
+    async def respond(request):
+        body = json.loads(request.content)
+        calls.append(body)
+        if len(calls) == 1:
+            content = json.dumps({
+                "reply": "Please confirm your route.",
+                "origin": None,
+                "destination": None,
+                "duration_days": None,
+                "itinerary": None,
+            })
+        else:
+            content = json.dumps({
+                "reply": "Route captured.",
+                "requirements": {"origin": "Mashhad", "destination": "Shiraz"},
+                "requirement_evidence": {
+                    "origin": "from Mashhad", "destination": "to Shiraz",
+                },
+                "ambiguous_requirements": {},
+                "clarification": None,
+            })
+        return httpx.Response(200, json={"choices": [{
+            "finish_reason": "stop", "message": {"content": content},
+        }]})
+
+    provider = OpenAiCompatibleProviderAdapter(
+        config("openai_compatible", "https://llm.hinaa.ir/v1", "TaHa1_VL", "secret"),
+        transport=httpx.MockTransport(respond),
+    )
+    result = asyncio.run(provider.invoke(ChatRequest(
+        locale="en-US", text="I want to travel from Mashhad to Shiraz",
+    )))
+    assert result.requirements == {"origin": "Mashhad", "destination": "Shiraz"}
+    assert len(calls) == 2
+    assert calls[0]["response_format"]["type"] == "json_schema"
+    assert calls[0]["response_format"]["json_schema"]["strict"] is True
+    assert "requirements" in calls[0]["response_format"]["json_schema"]["schema"]["properties"]
+    assert "Do not put fields such as origin" in calls[0]["messages"][0]["content"]
+    assert "Regenerate a complete response matching the required JSON schema" in calls[1]["messages"][-1]["content"]
+
+
+def test_gapgpt_keeps_existing_prompt_only_request_contract():
+    calls = []
+
+    async def respond(request):
+        calls.append(json.loads(request.content))
+        return httpx.Response(200, json={"choices": [{
+            "finish_reason": "stop",
+            "message": {"content": json.dumps({"reply": "Ready.", "requirements": {}})},
+        }]})
+
+    provider = OpenAiCompatibleProviderAdapter(
+        config("openai_compatible", "https://api.gapgpt.app/v1", "gpt-4o-mini", "secret"),
+        transport=httpx.MockTransport(respond),
+    )
+    asyncio.run(provider.invoke(ChatRequest(locale="en-US", text="Help plan a trip")))
+    assert "response_format" not in calls[0]
+
+
 def test_model_discovery_and_non_billable_connection_test_uses_real_wire_shape():
     requests = []
 
