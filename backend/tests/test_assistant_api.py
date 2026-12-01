@@ -430,6 +430,31 @@ def test_concurrent_status_requests_share_the_same_readiness_probe(monkeypatch):
         c.app.dependency_overrides.clear()
 
 
+@pytest.mark.parametrize(("available", "expected"), [(True, "connected"), (False, "unavailable")])
+def test_managed_assistant_status_checks_active_provider_connectivity_without_inference(
+    monkeypatch, available, expected,
+):
+    c, repo, gateway = client()
+    monkeypatch.setattr(
+        "app.api.assistant.effective_chat_status",
+        lambda _settings: {"mode": "managed", "state": "configured", "model_id": "TaHa1_VL"},
+    )
+
+    class Runtime:
+        async def check_available(self):
+            return available
+
+    monkeypatch.setattr("app.api.assistant.make_admin_chat_runtime", lambda _settings: Runtime())
+    try:
+        result = c.get("/api/v1/assistant/status")
+        assert result.status_code == 200
+        assert result.json()["state"] == expected
+        assert result.json()["inference_mode"] == "managed"
+        assert gateway.calls == [] and repo.calls == 0
+    finally:
+        c.app.dependency_overrides.clear()
+
+
 def test_assistant_candidate_uses_trip_contract_and_only_accepts_exact_source_spans():
     text = 'می‌خواهم چند روز از تهران به مناطق تاریخی شیراز سفر کنم و hiking دوست دارم'
     candidate = _candidate_profile(text, 'fa-IR', {

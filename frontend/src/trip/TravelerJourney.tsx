@@ -747,22 +747,9 @@ export function TravelerJourney({ locale, session, online, requirements, autoSta
           };
           const canApply = (fieldName: string, manualField: string) => candidateCanReplace(fieldName, manualField);
           if (interpreted && typed && typed.original_text === requirements.requestText) {
-            const modelLeftOpen = (field: keyof typeof typed.fields, draftField: string, manualField: string) =>
-              typed.fields[field]?.status !== 'known' && typed.fields[field]?.source === 'llm'
-              && canApply(draftField, manualField);
-            if (modelLeftOpen('destination', 'destinations', 'destination')) {
-              setDestinationNames([]); void resolveNames([]);
-            }
-            if (modelLeftOpen('duration_days', 'durationDays', 'duration')) setDurationText('');
-            if (modelLeftOpen('origin', 'origin', 'origin')) setOriginText('');
-            if (modelLeftOpen('travelers', 'travelerCount', 'travelers')) setTravelerCountText('');
-            if (modelLeftOpen('budget', 'budget', 'budget')) setBudgetText('');
-            if (modelLeftOpen('interests', 'interests', 'interests')) setInterestText('');
-            if (modelLeftOpen('travel_dates', 'travelDates', 'travelStart')
-                && modelLeftOpen('relative_start_date', 'relativeStartDate', 'travelStart')) {
-              setTravelStartText('');
-              if (canApply('travelDates', 'travelEnd')) setTravelEndText('');
-            }
+            // A model's `missing`/unknown answer is not evidence that a known
+            // fallback or traveler value should be erased. Only validated,
+            // evidence-backed known values below may replace editable fields.
             if (interpreted.destination && canApply('destinations', 'destination') && hasDirectEvidence('destination')) {
               setDestinationNames([interpreted.destination]); void resolveNames([interpreted.destination]); acceptAssistantProfileField('destination'); improved = true;
             }

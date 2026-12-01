@@ -34,7 +34,7 @@ from app.modules.trip.repository import (
     TravelerConflict, TravelerInvalidState, TravelerNotFound, TravelerRepository,
 )
 from app.modules.trip.schemas import ConversationDetail, MessageResponse, TripResponse, _bounded_json
-from app.modules.provider_admin.runtime import make_admin_chat_gateway
+from app.modules.provider_admin.runtime import make_admin_chat_gateway, make_admin_chat_runtime
 from app.modules.provider_admin.effective_route import effective_chat_mode, effective_chat_status
 
 router = APIRouter(prefix='/api/v1', tags=['traveler'])
@@ -244,6 +244,16 @@ async def assistant_status(
                 _model_readiness = (settings, now + 30, probe)
             if await asyncio.shield(_model_readiness[2]):
                 state = 'connected'
+        elif state == 'configured' and route_status['mode'] == 'managed':
+            now = monotonic()
+            if (_model_readiness is None or _model_readiness[0] is not settings
+                    or _model_readiness[1] <= now):
+                probe = asyncio.create_task(make_admin_chat_runtime(settings).check_available())
+                _model_readiness = (settings, now + 30, probe)
+            if await asyncio.shield(_model_readiness[2]):
+                state = 'connected'
+            else:
+                state = 'unavailable'
         return {'state': state, 'inference_mode': route_status['mode'], **budget}
     except Exception:
         return _error(503, 'assistant_status_unavailable')

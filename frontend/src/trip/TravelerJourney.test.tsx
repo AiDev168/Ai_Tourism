@@ -4,7 +4,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AuthSession } from '../auth/authApi';
 import { journeyMessages, localizeRecommendationCode } from '../i18n/journeyMessages';
-import { createTripRequirements, type TripRequirements } from './tripIntake';
+import { createTripRequirements, resolveRelativeTripDates, type TripRequirements } from './tripIntake';
 import { ApiDestinationCatalogPort } from './destinationCatalogApi';
 import { LocationReference, TravelerJourney } from './TravelerJourney';
 
@@ -39,6 +39,61 @@ beforeEach(() => {
 afterEach(() => { act(() => root.unmount()); host.remove(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 describe('persisted traveler journey', () => {
+  it('preserves fallback-extracted form values when the LLM leaves those fields unknown', async () => {
+    const requestText = '\u0627\u0632 \u0645\u0634\u0647\u062f \u0645\u06cc\u200c\u062e\u0648\u0627\u0645 \u0627\u0632 \u067e\u0633\u200c\u0641\u0631\u062f\u0627 \u0628\u0631\u0627\u06cc \u067e\u0646\u062c \u0631\u0648\u0632 \u0628\u0631\u0645 \u0634\u06cc\u0631\u0627\u0632. \u067e\u0646\u062c \u0646\u0641\u0631 \u0647\u0633\u062a\u06cc\u0645 \u0648 \u0628\u0648\u062f\u062c\u0647\u200c\u0645\u0648\u0646 \u06f3\u06f0 \u0645\u06cc\u0644\u06cc\u0648\u0646 \u062a\u0648\u0645\u0646\u0647. \u0628\u06cc\u0634\u062a\u0631 \u062c\u0627\u0647\u0627\u06cc \u062a\u0627\u0631\u06cc\u062e\u06cc \u0648 \u0628\u0627\u063a\u200c\u0647\u0627 \u0631\u0648 \u062f\u0648\u0633\u062a \u062f\u0627\u0631\u06cc\u0645.';
+    const parsed = createTripRequirements({ requestText, locale: 'fa-IR' });
+    expect(parsed.kind).not.toBe('invalid');
+    if (parsed.kind === 'invalid') return;
+    expect(parsed.requirements.origin.value).toBe('مشهد');
+    expect(parsed.requirements.destinations.value).toContain('شیراز');
+    expect(parsed.requirements.durationDays.value).toBe(5);
+    expect(parsed.requirements.travelerCount.value).toBe(5);
+    expect(parsed.requirements.budget.value).toMatchObject({ amount: 30, currency: 'TOMAN' });
+    expect(parsed.requirements.interests.value).toEqual(['historical_attractions', 'gardens']);
+    const resolved = resolveRelativeTripDates(parsed.requirements, '2026-11-15', 'Asia/Tehran');
+    expect(resolved.travelDates.value).toEqual({ start: '2026-11-17', end: '2026-11-21' });
+    const trip = tripRecord(requestText, { kind: 'ready', requirements: resolved });
+    const conversation = {
+      conversation_id: 'conversation-1', locale: 'fa-IR', version: 1,
+      started_at: trip.created_at, updated_at: trip.updated_at, last_message_at: trip.updated_at,
+      trips: [trip], messages: [],
+    };
+    const missing = { status: 'missing', value: null, source: 'llm' };
+    const fields = Object.fromEntries([
+      'destination', 'origin', 'relative_start_date', 'duration_days', 'travel_dates', 'travelers',
+      'budget', 'interests', 'soft_preferences', 'hard_constraints', 'accessibility',
+      'travel_difficulty', 'weather_preferences', 'local_cuisine',
+    ].map(key => [key, missing]));
+    const candidate = {
+      contract_version: 'trip-requirements-v1', original_text: requestText, locale: 'fa-IR', fields,
+      clarification: { missing_fields: [], ambiguous_fields: [], question_fields: [] },
+    };
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input); const method = init?.method ?? 'GET';
+      if (url.endsWith('/conversations?limit=50')) return response({ items: [], next_cursor: null });
+      if (url === '/api/v1/conversations' && method === 'POST') return response({ conversation, trip, initial_message: null }, 201);
+      if (url.endsWith('/assistant-turns') && method === 'POST') return response({
+        conversation: { ...conversation, version: 2 }, trip: { ...trip, version: 2 },
+        message: { message_id: 'assistant-1', trip_id: trip.trip_id, role: 'assistant', content: 'Please clarify the trip details.', created_at: trip.created_at },
+        candidate_requirements: candidate, extraction_path: 'llm', replayed: false,
+      });
+      throw new Error(`Unexpected request: ${method} ${url}`);
+    });
+    vi.spyOn(ApiDestinationCatalogPort.prototype, 'load').mockResolvedValue({ kind: 'available', boundary: 'knowledge.production_destinations', destinations: [] });
+    vi.stubGlobal('fetch', fetchMock);
+    await act(async () => root.render(<TravelerJourney locale="fa-IR" session={session} online requirements={resolved}
+      assistantConfigured autoStartConversation onSessionExpired={() => undefined} onRestoreRequest={() => undefined} onStartNewDraft={() => undefined} />));
+    await settle(); await settle();
+    expect(host.querySelector<HTMLInputElement>('#profile-origin')?.value).toBe(parsed.requirements.origin.value);
+    expect(host.querySelector<HTMLInputElement>('#profile-duration')?.value).toBe(String(parsed.requirements.durationDays.value));
+    expect(host.querySelector<HTMLInputElement>('#profile-travelers')?.value).toBe(String(parsed.requirements.travelerCount.value));
+    expect(host.querySelector<HTMLInputElement>('#profile-destination-0')?.value).toBe(parsed.requirements.destinations.value?.[0]);
+    expect(host.querySelector<HTMLInputElement>('#profile-budget')?.value).toContain('30');
+    expect(host.querySelector<HTMLTextAreaElement>('#profile-interests')?.value).toContain('تاریخی');
+    expect(host.querySelector<HTMLInputElement>('#profile-travel-start')?.value).toBe('2026-11-17');
+    expect(host.querySelector<HTMLInputElement>('#profile-travel-end')?.value).toBe('2026-11-21');
+  });
+
   it('automatically starts exactly one first AI turn without duplicating the initial user message', async () => {
     const requestText = 'Plan a trip to Shiraz for five people tomorrow';
     const parsed = createTripRequirements({ requestText, locale: 'en-US' });

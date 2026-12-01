@@ -95,6 +95,35 @@ def test_fallback_is_off_by_default_and_does_not_mask_active_failure():
     ]
 
 
+def test_managed_readiness_probes_only_the_active_validated_model_without_usage_event():
+    revision_id = uuid4()
+    registry = _Registry(_snapshot(revision_id))
+    probes = []
+
+    class Adapter:
+        async def test_connection(self):
+            probes.append("models")
+            return {"ok": True, "model_available": True}
+
+    runtime = AdminManagedChatAdapter(
+        registry, _Vault(), adapter_factory=lambda _config: Adapter()
+    )
+    assert asyncio.run(runtime.check_available()) is True
+    assert probes == ["models"]
+    assert registry.usage == []
+
+
+def test_managed_readiness_fails_closed_for_unvalidated_or_missing_route():
+    revision_id = uuid4()
+    invalid = _Registry(_snapshot(revision_id), snapshots={revision_id: _snapshot(uuid4())})
+    runtime = AdminManagedChatAdapter(invalid, _Vault(), adapter_factory=lambda _config: None)
+    assert asyncio.run(runtime.check_available()) is False
+
+    empty = _Registry(None)
+    runtime = AdminManagedChatAdapter(empty, _Vault(), adapter_factory=lambda _config: None)
+    assert asyncio.run(runtime.check_available()) is False
+
+
 def test_enabled_fallback_uses_only_explicit_validated_order_after_active_failure():
     active_id, fallback_id = uuid4(), uuid4()
     registry = _Registry(

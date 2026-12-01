@@ -48,6 +48,21 @@ def make_admin_chat_gateway(settings: Settings) -> AiProviderGateway[ChatRequest
     return make_admin_capability_gateway(settings, AiCapability.CHAT)
 
 
+def make_admin_chat_runtime(settings: Settings) -> "AdminManagedCapabilityAdapter":
+    """Build the managed Chat adapter for a non-generative readiness probe."""
+    if settings.ai_provider_vault_dir is None:
+        raise AiCapabilityUnavailable()
+    vault = (
+        AesGcmSecretVault(settings.ai_provider_vault_dir, settings.ai_provider_vault_key_file)
+        if settings.app_env.lower() in {"staging", "production"}
+        and settings.ai_provider_vault_key_file is not None
+        else DpapiSecretVault(settings.ai_provider_vault_dir)
+    )
+    return AdminManagedCapabilityAdapter(
+        provider_registry(settings), vault, AiCapability.CHAT
+    )
+
+
 def make_admin_capability_gateway(settings: Settings, capability: AiCapability):
     """Build the requested provider-neutral route; each call rereads its active revision."""
     if settings.ai_provider_vault_dir is None:
@@ -86,6 +101,31 @@ class AdminManagedCapabilityAdapter:
             lambda config: OpenAiCompatibleProviderAdapter(config)
         )
         self._semaphores: dict[str, asyncio.Semaphore] = {}
+
+    async def check_available(self) -> bool:
+        """Check only the active, validated model inventory; never generate or log usage."""
+        try:
+            capability = self.capability.value
+            snapshot = await asyncio.to_thread(self.registry.active_snapshot, capability)
+            if snapshot.revision_id is None or snapshot.config is None:
+                return False
+            eligible = await asyncio.to_thread(
+                self.registry.validated_snapshot, capability, snapshot.revision_id
+            )
+            if eligible.revision_id != snapshot.revision_id:
+                return False
+            binding = (eligible.config or {}).get("capabilities", {}).get(capability)
+            if not isinstance(binding, dict) or not isinstance(binding.get("model_id"), str):
+                return False
+            adapter = self.adapter_factory(self._config(eligible))
+            probe = getattr(adapter, "test_connection", None)
+            if probe is None:
+                return False
+            result = await probe()
+            return bool(result.get("ok"))
+        except Exception:
+            # Provider errors can contain private endpoints or credential details.
+            return False
 
     async def invoke(self, request):
         snapshot = None

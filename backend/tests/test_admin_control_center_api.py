@@ -95,7 +95,10 @@ def test_company_reviewer_sees_only_company_governance(monkeypatch):
         assert response.status_code == 200
         body = response.json()
         assert body["sections"] == {"companies": True, "destinations": False, "users": False, "system": False, "ai_providers": False}
-        assert body["ai_admin"] == {"authorized": False, "available": False, "scope": "server_not_configured"}
+        assert body["ai_admin"] == {
+            "authorized": False, "available": False, "scope": "server_not_configured",
+            "mode": "disabled", "state": "disabled", "model_id": None, "revision": None,
+        }
         assert body["privileged_writes_available"] is True
         assert all("identity.users" not in query for query in cursor.queries)
     finally:
