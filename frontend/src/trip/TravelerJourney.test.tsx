@@ -278,6 +278,7 @@ describe('persisted traveler journey', () => {
       trips: [trip], messages: [{ message_id: 'message-1', trip_id: trip.trip_id, role: 'user', content: requestText, created_at: trip.created_at }],
     };
     let savedPlan: Record<string, unknown> | null = null;
+    let recommendationCallCount = 0;
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input); const method = init?.method ?? 'GET';
       if (url === '/api/v1/assistant/status') return response({ state: 'configured', user_used: 0, user_remaining: 8, user_limit: 8, global_used: 0, global_remaining: 100, global_limit: 100 });
@@ -285,11 +286,31 @@ describe('persisted traveler journey', () => {
       if (url === '/api/v2/catalog/destinations') return response({ status: 'available', items: [], next_cursor: null });
       if (url === '/api/v1/conversations' && method === 'POST') return response({ conversation, trip, initial_message: conversation.messages[0] }, 201);
       if (url === `/api/v1/trips/${trip.trip_id}` && method === 'PATCH') return response({ ...trip, version: 2, confirmed_requirements: { confirmation_source: 'traveler_reviewed' } });
-      if (url === `/api/v1/trips/${trip.trip_id}/recommendations` && method === 'POST') return response({
-        recommendation_request_id: 'recommendation-request-1', status: 'empty', reason_code: 'no_eligible_candidates',
-        unresolved_fields: [], algorithm_version: 'deterministic-v1', trip_version: 2, items: [],
-      });
+      if (url === `/api/v1/trips/${trip.trip_id}/recommendations` && method === 'POST') {
+        recommendationCallCount += 1;
+        if (recommendationCallCount === 1) return response({
+          recommendation_request_id: 'recommendation-request-1', status: 'empty', reason_code: 'no_eligible_candidates',
+          unresolved_fields: [], requirement_assessments: [], waived_fields: [], not_evaluated_fields: [],
+          algorithm_version: 'deterministic-v1', retrieval_version: 'catalog-v1', trip_version: 2, items: [],
+        });
+        return response({
+          recommendation_request_id: 'recommendation-request-2', status: 'available', reason_code: null,
+          unresolved_fields: [], requirement_assessments: [], waived_fields: [], not_evaluated_fields: [],
+          algorithm_version: 'deterministic-v1', retrieval_version: 'catalog-v1', trip_version: 2,
+          items: [{ recommendation_id: 'recommendation-1', destination_id: 'published-1', rank: 1,
+            final_score: 1, matched_requirements: [], unknown_fields: [], warnings: [],
+            explanation_key: 'explicit_destination_match', score_components: [], evidence: [],
+            canonical_name: 'Published museum', localized_names: { 'en-US': 'Published museum' },
+            city_name: 'Shiraz', province_name: 'Fars', destination_type: 'museum' }],
+        });
+      }
       if (url === `/api/v1/trips/${trip.trip_id}` && method === 'GET') return response({ ...trip, version: 2 });
+      if (url === `/api/v1/trips/${trip.trip_id}/itineraries` && method === 'POST') return response({
+        itinerary_id: 'catalogue-itinerary-1', trip_id: trip.trip_id, revision: 1, version: 2,
+        day_count: 3, status: 'partial', unplanned_days: [2, 3], title_by_locale: { 'en-US': 'Catalogue plan' },
+        stops: [{ recommendation_id: 'recommendation-1', day_number: 1, stop_order: 1, notes_by_locale: {} }],
+        recommendation_request_id: 'recommendation-request-2', updated_at: trip.updated_at,
+      }, 201);
       if (url === `/api/v1/trips/${trip.trip_id}/provisional-itineraries` && method === 'GET') return response({ error: { code: 'not_found' } }, 404);
       if (url === `/api/v1/conversations/${conversation.conversation_id}/assistant-turns` && method === 'POST') {
         const body = JSON.parse(String(init?.body));
@@ -382,6 +403,17 @@ describe('persisted traveler journey', () => {
     const updateCall = fetchMock.mock.calls.find(call => String(call[0]) === '/api/v1/provisional-itineraries/provisional-1' && call[1]?.method === 'PUT')!;
     expect(JSON.parse(String(updateCall[1]?.body)).days[0].stops[0]).toMatchObject({ name: 'Traveler-selected museum', role: 'traveler_provided' });
     expect(host.textContent).toContain('Save edits');
+
+    // New published coverage must not hide or replace the already-saved
+    // provisional draft. Rechecking the catalogue may create a separate
+    // catalogue itinerary, while the prior draft remains accessible/editable.
+    const refreshCatalogue = [...host.querySelectorAll('button')]
+      .find(button => button.textContent === journeyMessages['en-US'].findRecommendations)!;
+    await act(async () => { refreshCatalogue.click(); }); await settle();
+    expect(recommendationCallCount).toBe(2);
+    expect(host.querySelector('#provisional-itinerary-title')).toBeTruthy();
+    expect(host.querySelector<HTMLInputElement>('#provisional-name-1-0')?.value).toBe('Traveler-selected museum');
+    expect(host.textContent).toContain(journeyMessages['en-US'].provenanceTravelerStop);
   });
 
   it('renders the privacy notice in all supported directions/locales and keeps anonymous intake transient', async () => {
