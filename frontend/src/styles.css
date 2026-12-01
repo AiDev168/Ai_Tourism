@@ -1702,3 +1702,8 @@ html[data-rahgard-theme="dark"] .unified-trip-experience .privacy-notice {
   background: #20283d;
   border-color: #7c6ba4;
 }
+
+html[data-rahgard-theme="light"] .partner-workspace :where(input,textarea)::placeholder {
+  color: #536079;
+  opacity: 1;
+}

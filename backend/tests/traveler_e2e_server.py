@@ -382,6 +382,45 @@ def _isolated_partner_counts(database: dict[str, Any]) -> dict[str, int] | None:
         return None
 
 
+def _isolated_partner_price_rows(database: dict[str, Any], organization_id: str) -> list[dict[str, Any]] | None:
+    """Expose only test-company price columns from the marker-guarded disposable DB."""
+    if (os.environ.get("RAHGARD_NATIONAL_CATALOGUE_E2E") != "1"
+            or not re.fullmatch(r"[0-9a-fA-F-]{36}", organization_id)):
+        return None
+    owner_password = os.environ.get("AUTH_TEST_DATABASE_OWNER_PASSWORD", "")
+    marker = os.environ.get("AUTH_TEST_DATABASE_MARKER", "")
+    if not owner_password or not marker:
+        return None
+    try:
+        with psycopg.connect(
+            **{**database, "user": "ai_tourism_owner", "password": owner_password},
+            connect_timeout=2, row_factory=dict_row,
+        ) as connection:
+            identity = connection.execute(
+                """SELECT current_database() AS db,
+                          (SELECT count(*) FROM public.ai_tourism_auth_test_marker) AS marker_count,
+                          (SELECT min(marker_value) FROM public.ai_tourism_auth_test_marker) AS marker"""
+            ).fetchone()
+            if (identity["db"] != database["dbname"] or identity["marker_count"] != 1
+                    or not __import__("hmac").compare_digest(identity["marker"] or "", marker)):
+                return None
+            company = connection.execute(
+                "SELECT 1 FROM partner.organizations WHERE organization_id=%s AND display_name='Acceptance Travel Company'",
+                (organization_id,),
+            ).fetchone()
+            if company is None:
+                return None
+            rows = connection.execute(
+                """SELECT price_state, amount::text AS amount, currency, denomination, unit,
+                          tax_included, observed_at IS NOT NULL AS has_observation_time
+                   FROM partner.prices WHERE organization_id=%s ORDER BY created_at, price_id""",
+                (organization_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+    except Exception:
+        return None
+
+
 def _account_state(database: dict[str, Any], user_id: str, phone: str) -> dict[str, Any]:
     with psycopg.connect(**database, connect_timeout=2, row_factory=dict_row) as connection:
         row = connection.execute(
@@ -529,6 +568,9 @@ class _ControlHandler(socketserver.StreamRequestHandler):
             elif action == "isolated_partner_counts":
                 counts = _isolated_partner_counts(self.server.database)
                 result = {"ok": counts is not None, **(counts or {})}
+            elif action == "isolated_partner_price_rows":
+                rows = _isolated_partner_price_rows(self.server.database, str(command.get("organization_id", "")))
+                result = {"ok": rows is not None, "rows": rows or []}
             elif action == "approve_isolated_test_organization":
                 approved, reason = _approve_isolated_test_organization(
                     self.server.database,

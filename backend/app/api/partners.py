@@ -17,6 +17,7 @@ from app.api.auth import authenticated_user, require_authenticated_csrf
 from app.api.admin_guards import require_privileged_admin_step_up
 from app.core.config import Settings, get_settings
 from app.modules.identity.auth_service import AuthenticatedUser
+from app.modules.partner_pricing import parse_money_decimal, parse_price_basis
 
 router = APIRouter(prefix="/api/v1/partners", tags=["partner-workspace"])
 
@@ -177,6 +178,20 @@ class PriceInput(BaseModel):
     observed_at: datetime | None = None
     valid_from: datetime | None = None
     valid_until: datetime | None = None
+
+    @field_validator("amount", mode="before")
+    @classmethod
+    def exact_amount(cls, value: object) -> Decimal | None:
+        if value is None:
+            return None
+        return parse_money_decimal(value)
+
+    @field_validator("unit")
+    @classmethod
+    def canonical_price_basis(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return parse_price_basis(value)
 
 
 class AvailabilityInput(BaseModel):

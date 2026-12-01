@@ -282,7 +282,17 @@ async function startWeb() {
 }
 
 async function signIn(page, controlPort, controlToken, phone) {
-  await page.locator('.auth-entry > button').first().click();
+  const entry = page.locator('.auth-entry > button').first();
+  const panel = page.locator('.auth-panel[role="dialog"][aria-modal="true"]');
+  for (let attempt = 0; attempt < 2 && !(await panel.isVisible().catch(() => false)); attempt += 1) {
+    await page.waitForFunction(() => {
+      const button = document.querySelector('.auth-entry > button');
+      return button instanceof HTMLButtonElement && !button.disabled;
+    }, null, { timeout: 15_000 });
+    await entry.dispatchEvent('click');
+    await page.waitForTimeout(100);
+  }
+  await page.locator('.auth-panel').waitFor({ state: 'visible' });
   await page.locator('#auth-phone').fill(phone);
   await page.locator('.auth-panel button[type="submit"]').click();
   await page.locator('#auth-code').waitFor({ state: 'visible' });
@@ -946,7 +956,7 @@ async function runNationalCatalogueAcceptance(browser, api, audit, artifactRoot)
 
     // Company tenant one: browser-authenticated organization/service/offer lifecycle.
     await page.locator('.auth-signed-in button').first().click();
-    await page.locator('.auth-entry > button').first().waitFor({ state: 'visible' });
+    await page.goto(webOrigin, { waitUntil: 'domcontentloaded' });
     currentPhone = companyPhone;
     currentIdentity = await signIn(page, api.controlPort, api.controlToken, companyPhone);
     await page.goto(`${webOrigin}/partners`, { waitUntil: 'domcontentloaded' });
@@ -989,6 +999,7 @@ async function runNationalCatalogueAcceptance(browser, api, audit, artifactRoot)
         throw new Error(`partner_ui_submit_failed_${response.status()}_${detailCode}`);
       }
       trace.push({ method, path: new URL(response.url()).pathname, status: response.status() });
+      return response;
     };
     const orgForm = page.locator('form.partner-card').filter({ has: page.getByRole('heading', { name: 'Company', exact: true }) });
     const companyUserId = currentIdentity.userId;
@@ -1145,12 +1156,121 @@ async function runNationalCatalogueAcceptance(browser, api, audit, artifactRoot)
     if (!offer) throw new Error('partner_offer_not_created_from_browser_form');
     await page.getByTestId('partner-offer-select').selectOption(String(offer.offer_id));
 
-    const priceForm = page.locator('form.partner-card').filter({ has: page.getByRole('heading', { name: 'Price', exact: true }) });
-    await priceForm.getByLabel('Amount', { exact: true }).fill('1200000');
-    await priceForm.getByLabel('Currency code', { exact: true }).fill('IRR');
-    await priceForm.getByLabel('Amount denomination', { exact: true }).fill('Rial');
-    await priceForm.getByLabel('Price basis').fill('per_person');
-    await partnerSubmit(priceForm.getByRole('button', { name: 'Add a new observation', exact: true }), /^\/api\/v1\/partners\/organizations\/[0-9a-f-]+\/prices$/i);
+    const priceForm = page.getByTestId('partner-price-form');
+    const priceSubmit = priceForm.getByRole('button', { name: 'Add a new observation', exact: true });
+    const pricePath = /^\/api\/v1\/partners\/organizations\/[0-9a-f-]+\/prices$/i;
+    const readPriceRows = async () => {
+      const result = await checkedControl(api.controlPort, api.controlToken,
+        { action: 'isolated_partner_price_rows', organization_id: organization });
+      return result.rows;
+    };
+    const assertNoPriceWrite = async expectedAlert => {
+      const before = networkTrace.filter(item => item.phase === 'request' && item.method === 'POST' && pricePath.test(item.path)).length;
+      await priceSubmit.click();
+      if (expectedAlert) await priceForm.getByRole('alert').filter({ hasText: expectedAlert }).waitFor({ state: 'visible' });
+      else if (await priceForm.locator('#partner-price-amount').evaluate(element => element.checkValidity())) {
+        throw new Error('blank_known_price_was_browser_valid');
+      }
+      await page.waitForTimeout(100);
+      const after = networkTrace.filter(item => item.phase === 'request' && item.method === 'POST' && pricePath.test(item.path)).length;
+      if (after !== before) throw new Error('invalid_price_attempt_reached_api');
+    };
+    await priceForm.locator('#partner-price-amount').fill('');
+    await assertNoPriceWrite(null);
+    for (const invalid of [
+      { amount:'1,23', message:'three-digit grouping' },
+      { amount:'-1', message:'cannot be negative' },
+      { amount:'1.234', message:'two decimal places' },
+    ]) {
+      await priceForm.locator('#partner-price-amount').fill(invalid.amount);
+      await assertNoPriceWrite(invalid.message);
+    }
+    const priceCases = [
+      { name:'persian_toman_per_person', state:'known', amount:'۱٬۰۰۰', currency:'IRR', denomination:'toman', basis:'person', tax:'true', expected:{ price_state:'known',amount:'1000.00',currency:'IRR',denomination:'toman',unit:'person',tax_included:true } },
+      { name:'arabic_rial_total', state:'known', amount:'١٬٠٠٠', currency:'IRR', denomination:'rial', basis:'total', tax:'false', expected:{ price_state:'known',amount:'1000.00',currency:'IRR',denomination:'rial',unit:'total',tax_included:false } },
+      { name:'zero_known', state:'known', amount:'0', currency:'IRR', denomination:'toman', basis:'person', tax:'', expected:{ price_state:'known',amount:'0.00',currency:'IRR',denomination:'toman',unit:'person',tax_included:null } },
+      { name:'exact_fraction', state:'known', amount:'1234.56', currency:'USD', denomination:'USD', basis:'service', tax:'true', expected:{ price_state:'known',amount:'1234.56',currency:'USD',denomination:'USD',unit:'service',tax_included:true } },
+      { name:'known_to_unknown', state:'unknown', prepareKnown:true, expected:{ price_state:'unknown',amount:null,currency:null,denomination:null,unit:null,tax_included:null } },
+      { name:'not_applicable', state:'not_applicable', expected:{ price_state:'not_applicable',amount:null,currency:null,denomination:null,unit:null,tax_included:null } },
+      { name:'conflicting', state:'conflicting', expected:{ price_state:'conflicting',amount:null,currency:null,denomination:null,unit:null,tax_included:null } },
+    ];
+    const expectedRows = [];
+    let rowsBefore = await readPriceRows();
+    if (rowsBefore.length !== 0) throw new Error('test_company_price_history_not_empty_at_start');
+    for (const testCase of priceCases) {
+      if (testCase.prepareKnown) {
+        await priceForm.locator('#partner-price-amount').fill('987');
+        await priceForm.locator('#partner-price-currency').fill('IRR');
+        await priceForm.locator('#partner-price-denomination').selectOption('toman');
+        await priceForm.locator('#partner-price-unit').selectOption('person');
+        await priceForm.getByLabel('Tax included? (optional)').selectOption('true');
+      } else if (testCase.state === 'known') {
+        await priceForm.locator('[data-testid="partner-price-state"]').selectOption('known');
+        await priceForm.locator('#partner-price-amount').fill(testCase.amount);
+        await priceForm.locator('#partner-price-currency').fill(testCase.currency);
+        if (testCase.currency === 'IRR') {
+          await priceForm.locator('#partner-price-denomination').selectOption(testCase.denomination);
+        } else {
+          await priceForm.locator('#partner-price-denomination').fill(testCase.denomination);
+        }
+        await priceForm.locator('#partner-price-unit').selectOption(testCase.basis);
+        await priceForm.getByLabel('Tax included? (optional)').selectOption(testCase.tax);
+      }
+      await priceForm.locator('[data-testid="partner-price-state"]').selectOption(testCase.state);
+      const response = await partnerSubmit(priceSubmit, pricePath);
+      const sent = response.request().postDataJSON();
+      if (sent.price_state !== testCase.state) throw new Error(`price_form_state_mismatch_${testCase.name}`);
+      if (testCase.state !== 'known' && ['amount','currency','denomination','unit','tax_included'].some(key => Object.hasOwn(sent,key))) {
+        throw new Error(`unknown_price_sent_monetary_claim_${testCase.name}`);
+      }
+      const currentRows = await readPriceRows();
+      if (currentRows.length !== expectedRows.length + 1) throw new Error(`price_observation_not_appended_${testCase.name}`);
+      const actual = currentRows.at(-1);
+      for (const [key,value] of Object.entries(testCase.expected)) {
+        if ((actual[key] ?? null) !== value) throw new Error(`postgres_price_value_mismatch_${testCase.name}_${key}`);
+      }
+      const stableBefore = currentRows.slice(0,-1).map(row => ({...row}));
+      if (JSON.stringify(stableBefore) !== JSON.stringify(expectedRows)) throw new Error(`prior_price_observation_mutated_${testCase.name}`);
+      expectedRows.push({...actual});
+      rowsBefore = currentRows;
+    }
+    let priceWorkspace = await requestBrowserJson(page, `/api/v1/partners/organizations/${organization}/workspace?locale=en-US`, 'GET', undefined, undefined, trace);
+    if (priceWorkspace.prices.length !== priceCases.length) throw new Error('price_workspace_api_readback_count_mismatch');
+    for (let index=0; index<priceCases.length; index++) {
+      // The public workspace contract orders observations newest first; the
+      // independent control query above returns insertion order oldest first.
+      const expectedCase = priceCases[priceCases.length - index - 1];
+      for (const [key,value] of Object.entries(expectedCase.expected)) {
+        const actualValue = priceWorkspace.prices[index][key] ?? null;
+        const normalizeAmount = item => item == null ? null : String(item).replace(/(\.\d*?)0+$/, '$1').replace(/\.$/, '');
+        if (key === 'amount' ? normalizeAmount(actualValue) !== normalizeAmount(value) : actualValue !== value) {
+          throw new Error(`price_workspace_api_readback_mismatch_${index}_${key}`);
+        }
+      }
+    }
+    const priceMatrix = [];
+    const themeToggle = page.locator('.rahgard-theme-toggle');
+    for (const locale of ['fa-IR','en-US','ar']) {
+      await page.locator('#locale').selectOption(locale);
+      await page.waitForFunction(value => document.documentElement.lang === value, locale);
+      for (const theme of ['light','dark']) {
+        if (await page.locator('html').getAttribute('data-rahgard-theme') !== theme) await themeToggle.click();
+        await page.waitForFunction(value => document.documentElement.dataset.rahgardTheme === value, theme);
+        for (const width of [390,1440]) {
+          await page.setViewportSize({width,height:width===390?844:1000});
+          await priceForm.scrollIntoViewIfNeeded();
+          const screenshot = `price-form-${locale}-${theme}-${width}.png`;
+          await page.screenshot({path:resolve(artifactRoot,screenshot),fullPage:true,animations:'disabled'});
+          priceMatrix.push({locale,theme,width,screenshot});
+        }
+      }
+    }
+    await page.locator('#locale').selectOption('en-US');
+    await page.waitForFunction(() => document.documentElement.lang === 'en-US');
+    if (await page.locator('html').getAttribute('data-rahgard-theme') !== 'light') await themeToggle.click();
+    await page.waitForFunction(() => document.documentElement.dataset.rahgardTheme === 'light');
+    await page.setViewportSize({width:1440,height:1000});
+    const priceStatusHistory = expectedRows.map(({price_state,amount,currency,denomination,unit,tax_included}) => ({price_state,amount,currency,denomination,unit,tax_included}));
 
     const availabilityForm = page.locator('form.partner-card').filter({ has: page.getByRole('heading', { name: 'Availability', exact: true }) });
     await availabilityForm.getByLabel('Service time').fill(scheduleStart);
@@ -1159,12 +1279,22 @@ async function runNationalCatalogueAcceptance(browser, api, audit, artifactRoot)
     await page.reload({ waitUntil: 'domcontentloaded' });
     workspace = await requestBrowserJson(page, `/api/v1/partners/organizations/${organization}/workspace`, 'GET', undefined, undefined, trace);
     if (workspace.services.length !== 1 || workspace.destinations.length !== 1 || workspace.schedules.length !== 1
-        || workspace.offers.length !== 1 || workspace.prices.length !== 1 || workspace.availability.length !== 1) {
+        || workspace.offers.length !== 1 || workspace.prices.length !== priceCases.length || workspace.availability.length !== 1) {
       throw new Error('partner_workspace_data_not_persisted');
     }
+    await page.locator('.auth-signed-in button').first().click();
+    await page.locator('.auth-entry > button').first().waitFor({ state: 'visible' });
+    currentPhone = companyPhone;
+    currentIdentity = await signIn(page, api.controlPort, api.controlToken, companyPhone);
+    await page.goto(`${webOrigin}/partners`, { waitUntil: 'domcontentloaded' });
+    workspace = await requestBrowserJson(page, `/api/v1/partners/organizations/${organization}/workspace?locale=en-US`, 'GET', undefined, undefined, trace);
+    if (workspace.prices.length !== priceCases.length) throw new Error('price_history_missing_after_reauthentication');
+    const reopenedPriceRows = await readPriceRows();
+    if (JSON.stringify(reopenedPriceRows) !== JSON.stringify(expectedRows)) throw new Error('postgres_price_history_changed_after_reauthentication');
     await captureWithoutAccountIdentifier(page, resolve(operatorDir, 'partner-workspace-persisted.png'), { fullPage: true });
     partnerSummary = { organizations: 1, services: workspace.services.length, linkedDestinations: workspace.destinations.length,
-      schedules: workspace.schedules.length, offers: workspace.offers.length, prices: workspace.prices.length, availability: workspace.availability.length };
+      schedules: workspace.schedules.length, offers: workspace.offers.length, prices: workspace.prices.length, availability: workspace.availability.length,
+      priceObservations: priceStatusHistory, priceUiMatrix: priceMatrix, exactDecimalPersistence: true, appendOnlyHistory: true };
     partnerSummary.review = {
       eligibleOrganizations: reviewedCounts.eligible_organizations,
       verificationCases: reviewedCounts.verification_cases,
@@ -1184,7 +1314,7 @@ async function runNationalCatalogueAcceptance(browser, api, audit, artifactRoot)
     const deniedRead = await browserApi(page, `/api/v1/partners/organizations/${organization}/workspace`, 'GET');
     const deniedWrite = await browserApi(page, `/api/v1/partners/organizations/${organization}/services`, 'POST', currentIdentity.csrfToken,
       { service_type: 'tour', locale: 'en-US', display_name: 'forged' });
-    if (deniedRead.status !== 200 || deniedRead.payload?.services?.length !== 0
+    if (deniedRead.status !== 200 || deniedRead.payload?.services?.length !== 0 || deniedRead.payload?.prices?.length !== 0
         || deniedWrite.status !== 403) {
       throw new Error(`partner_cross_tenant_access_not_denied_${deniedRead.status}_${deniedWrite.status}`);
     }
@@ -1530,7 +1660,7 @@ async function runNationalCatalogueAcceptance(browser, api, audit, artifactRoot)
         || counts.services - baselineCounts.services !== 1
         || counts.schedules - baselineCounts.schedules !== 1
         || counts.offers - baselineCounts.offers !== 1
-        || counts.prices - baselineCounts.prices !== 1
+        || counts.prices - baselineCounts.prices !== 7
         || counts.availability - baselineCounts.availability !== 1
         || counts.itineraries - baselineCounts.itineraries !== 2) {
       throw new Error('national_postgres_acceptance_counts_mismatch');
