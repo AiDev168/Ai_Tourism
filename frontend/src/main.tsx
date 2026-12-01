@@ -51,6 +51,11 @@ void bootstrap();
 
 if ('serviceWorker' in navigator && import.meta.env.PROD) {
   window.addEventListener('load', () => {
-    void navigator.serviceWorker.register('/sw.js');
+    // Arvan may retain a stale response for the stable /sw.js URL even when
+    // the origin sends no-store. Key the registration by this hashed app
+    // entrypoint so installed PWAs fetch the matching worker for each build.
+    const appBundle = new URL(import.meta.url).pathname.split('/').pop() ?? 'rahgard';
+    const workerUrl = `/sw.js?build=${encodeURIComponent(appBundle)}`;
+    void navigator.serviceWorker.register(workerUrl, { updateViaCache: 'none' });
   });
 }

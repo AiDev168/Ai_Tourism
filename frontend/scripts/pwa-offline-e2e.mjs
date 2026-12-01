@@ -60,6 +60,21 @@ try {
   await page.evaluate(() => navigator.serviceWorker.ready);
   await page.waitForFunction(() => navigator.serviceWorker.controller !== null, null, { timeout: 30_000 });
 
+  const registration = await page.evaluate(async () => {
+    const active = await navigator.serviceWorker.ready;
+    const moduleScript = document.querySelector('script[type="module"]')?.src;
+    return {
+      scriptUrl: active.active?.scriptURL ?? '',
+      updateViaCache: active.updateViaCache,
+      appBundle: moduleScript ? new URL(moduleScript).pathname.split('/').pop() : null,
+    };
+  });
+  const registeredWorker = new URL(registration.scriptUrl);
+  assert.equal(registeredWorker.pathname, '/sw.js', 'Unexpected service worker path');
+  assert.equal(registeredWorker.searchParams.get('build'), registration.appBundle,
+    'Service worker URL is not cache-busted by the current hashed app bundle');
+  assert.equal(registration.updateViaCache, 'none', 'Browser HTTP cache may hide a newer worker');
+
   const preflight = await page.evaluate(async () => {
     const names = (await caches.keys()).filter(name => name.startsWith('rahgard-shell-'));
     if (names.length !== 1) return { names, urls: [] };
