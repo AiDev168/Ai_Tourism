@@ -192,7 +192,28 @@ export function PartnerWorkspace({ locale, csrfToken }: { locale: Locale; csrfTo
           </div>)}
           {typeof linkedItem.request_snapshot.original_request === 'string' && <div><dt>{locale === 'fa-IR' ? 'متن اصلی درخواست (با اجازهٔ مسافر)' : 'Original request with consent'}</dt><dd dir="auto">{linkedItem.request_snapshot.original_request}</dd></div>}
         </dl> : <div className="partner-readable-itinerary">
-          {Array.isArray(linkedItem.itinerary_snapshot.published_itineraries)
+          {Array.isArray(linkedItem.itinerary_snapshot.combined_itineraries)
+            && (linkedItem.itinerary_snapshot.combined_itineraries as Array<Record<string,unknown>>).map((plan,index) => {
+              const stops = Array.isArray(plan.stops) ? plan.stops as Array<Record<string,unknown>> : [];
+              return <article className="partner-shared-plan" key={String(plan.itinerary_id ?? index)}>
+                <h3>{String(plan.title || t.itinerary)}</h3>
+                <p>{String(plan.coverage_status ?? 'partial') === 'complete'
+                  ? (locale === 'fa-IR' ? 'برای همهٔ روزها مکان ثبت شده است؛ این به معنی تأیید کامل اطلاعات نیست.' : locale === 'ar' ? 'توجد أماكن لكل الأيام؛ وهذا لا يعني أن جميع المعلومات موثقة.' : 'Each day has a place; this does not mean every fact is verified.')
+                  : (locale === 'fa-IR' ? 'این برنامه روزهای بدون مکان برنامه‌ریزی‌شده دارد.' : locale === 'ar' ? 'تتضمن الخطة أياماً بلا أماكن مخططة.' : 'Some days have no planned place.')}</p>
+                <ol>{stops.map((stop,position) => <li key={String(stop.stop_id ?? position)} dir="auto">
+                  {locale === 'fa-IR' ? 'روز' : locale === 'ar' ? 'اليوم' : 'Day'} {String(stop.day_number ?? '—')} · {String(stop.name ?? '')}
+                  <p className={stop.source_kind === 'traveler_entered' ? 'partner-unverified-label' : 'destination-provenance'}>
+                    {stop.source_kind === 'traveler_entered'
+                      ? (locale === 'fa-IR' ? 'مکان واردشده توسط شما' : locale === 'ar' ? 'مكان أدخله المسافر' : 'Traveler-entered place')
+                      : String(stop.current_publication_status ?? '') === 'withdrawn'
+                        ? (locale === 'fa-IR' ? 'مقصد منتشرشده در گذشته؛ اکنون منتشر نیست' : locale === 'ar' ? 'وجهة منشورة سابقاً ولم تعد منشورة' : 'Previously published; now withdrawn')
+                        : (locale === 'fa-IR' ? 'برگرفته از پایگاه داده رهگرد' : locale === 'ar' ? 'وجهة من دليل رهگرد المنشور' : 'Published Rahgard catalogue destination')}
+                  </p>
+                </li>)}</ol>
+              </article>;
+            })}
+          {!(Array.isArray(linkedItem.itinerary_snapshot.combined_itineraries)
+            && linkedItem.itinerary_snapshot.combined_itineraries.length > 0) && Array.isArray(linkedItem.itinerary_snapshot.published_itineraries)
             && linkedItem.itinerary_snapshot.published_itineraries.map((plan,index) => {
               const planData = plan as Record<string,unknown>;
               const stops = Array.isArray(planData.stops) ? planData.stops as Array<Record<string,unknown>> : [];
@@ -206,7 +227,8 @@ export function PartnerWorkspace({ locale, csrfToken }: { locale: Locale; csrfTo
                 {!stops.length && <p>{locale === 'fa-IR' ? 'هنوز توقفی ثبت نشده است.' : 'No stops saved yet.'}</p>}
               </article>;
             })}
-          {Boolean(linkedItem.itinerary_snapshot.provisional) && typeof linkedItem.itinerary_snapshot.provisional === 'object'
+          {!(Array.isArray(linkedItem.itinerary_snapshot.combined_itineraries)
+            && linkedItem.itinerary_snapshot.combined_itineraries.length > 0) && Boolean(linkedItem.itinerary_snapshot.provisional) && typeof linkedItem.itinerary_snapshot.provisional === 'object'
             && <article className="partner-shared-plan">
               <strong className="partner-unverified-label">{locale === 'fa-IR' ? 'برنامهٔ موقت — تأییدنشده' : t.unverified}</strong>
               {(Array.isArray((linkedItem.itinerary_snapshot.provisional as Record<string,unknown>).days)
@@ -225,7 +247,8 @@ export function PartnerWorkspace({ locale, csrfToken }: { locale: Locale; csrfTo
                 })}
               <p>{t.unverified}</p>
             </article>}
-          {!(Array.isArray(linkedItem.itinerary_snapshot.published_itineraries) && linkedItem.itinerary_snapshot.published_itineraries.length)
+          {!(Array.isArray(linkedItem.itinerary_snapshot.combined_itineraries) && linkedItem.itinerary_snapshot.combined_itineraries.length)
+            && !(Array.isArray(linkedItem.itinerary_snapshot.published_itineraries) && linkedItem.itinerary_snapshot.published_itineraries.length)
             && !linkedItem.itinerary_snapshot.provisional
             && <p>{locale === 'fa-IR' ? 'برنامه‌ای برای این نسخه به اشتراک گذاشته نشده است.' : 'No itinerary has been shared in this revision.'}</p>}
         </div>}

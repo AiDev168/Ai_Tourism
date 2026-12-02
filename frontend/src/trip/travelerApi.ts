@@ -247,6 +247,20 @@ export type ItineraryStop = {
   localized_names?: Partial<Record<Locale, string | null>>;
   city_name?: string | null;
   province_name?: string;
+  source_kind?: 'catalogue_published';
+  source_references?: Array<Record<string, unknown>>;
+  source_checked_at?: string | null;
+  current_publication_status?: 'published' | 'withdrawn' | 'unavailable' | 'legacy_snapshot_missing';
+};
+
+export type SupplementalItineraryStop = {
+  supplemental_stop_id: string;
+  name: string;
+  day_number: number;
+  stop_order: number;
+  notes_by_locale: Partial<Record<Locale, string>>;
+  source_kind: 'traveler_entered';
+  verification_status: 'unverified';
 };
 
 export type ItineraryRecord = {
@@ -262,6 +276,9 @@ export type ItineraryRecord = {
   warning_codes?: string[];
   title_by_locale: Partial<Record<Locale, string>>;
   stops: ItineraryStop[];
+  supplemental_stops: SupplementalItineraryStop[];
+  combined_stops: Array<Record<string, unknown>>;
+  information_status: string;
   recommendation_request_id: string;
   updated_at: string;
 };
@@ -457,6 +474,7 @@ export const travelerApi = {
     expected_revision: number;
     title_by_locale: Partial<Record<Locale, string>>;
     stops: Array<{ recommendation_id: string; day_number: number; stop_order: number; notes_by_locale: Partial<Record<Locale, string>> }>;
+    supplemental_stops?: Array<{ supplemental_stop_id?: string; name: string; day_number: number; stop_order: number; notes_by_locale: Partial<Record<Locale, string>> }>;
   }) => request<ItineraryRecord>(`/itineraries/${encodeURIComponent(itineraryId)}`, csrf, json('PUT', body)),
   deleteAccount: (csrf: string) => request<void>('/auth/me', csrf, { method: 'DELETE' }),
 };

@@ -963,6 +963,7 @@ class TravelerRepository:
         day_count: int,
         title_by_locale: dict[str, str],
         stops: list[dict[str, Any]],
+        source_snapshots: dict[str, dict[str, Any]] | None = None,
     ) -> UUID:
         with self.connection() as conn, conn.transaction():
             trip = conn.execute(
@@ -1003,7 +1004,7 @@ class TravelerRepository:
                     next(iter(title_by_locale.values()), "Trip plan"), day_count, Jsonb(title_by_locale),
                 ),
             )
-            self._insert_stops(conn, itinerary_id, stops)
+            self._insert_stops(conn, itinerary_id, stops, source_snapshots or {})
             # Sharing revisions are captured after the stop rows exist so the
             # company snapshot is complete and represents one coherent plan.
             conn.execute(
@@ -1014,18 +1015,21 @@ class TravelerRepository:
 
     @staticmethod
     def _insert_stops(
-        conn: psycopg.Connection[Any], itinerary_id: UUID, stops: list[dict[str, Any]]
+        conn: psycopg.Connection[Any], itinerary_id: UUID, stops: list[dict[str, Any]],
+        source_snapshots: dict[str, dict[str, Any]] | None = None,
     ) -> None:
         for stop in stops:
+            snapshot = (source_snapshots or {}).get(str(stop["recommendation_id"]), {})
             conn.execute(
                 """INSERT INTO travel.itinerary_stops
                    (itinerary_stop_id,itinerary_id,destination_id,recommendation_id,day_number,
                     stop_order,planned_start_time,duration_minutes,travel_to_next_estimate_minutes,
-                    notes_fa,notes_by_locale,is_synthetic)
-                   VALUES (%s,%s,%s,%s,%s,%s,NULL,NULL,NULL,NULL,%s,FALSE)""",
+                    notes_fa,notes_by_locale,is_synthetic,source_snapshot)
+                   VALUES (%s,%s,%s,%s,%s,%s,NULL,NULL,NULL,NULL,%s,FALSE,%s)""",
                 (
                     uuid4(), itinerary_id, int(stop["destination_id"]), stop["recommendation_id"],
                     stop["day_number"], stop["stop_order"], Jsonb(stop.get("notes_by_locale", {})),
+                    Jsonb(snapshot),
                 ),
             )
 
@@ -1033,7 +1037,7 @@ class TravelerRepository:
         with self.connection() as conn:
             row = conn.execute(
                 """SELECT i.itinerary_id,i.trip_id,i.recommendation_request_id,i.version,i.revision,
-                          i.day_count,i.title_by_locale,i.updated_at,t.user_id
+                          i.day_count,i.title_by_locale,i.updated_at,i.supplemental_stops,t.user_id
                    FROM travel.itineraries i JOIN travel.trips t USING(trip_id)
                    WHERE i.itinerary_id=%s AND t.user_id=%s""",
                 (itinerary_id, user_id),
@@ -1042,12 +1046,12 @@ class TravelerRepository:
                 return None
             stops = conn.execute(
                 """SELECT s.itinerary_stop_id,s.recommendation_id,s.destination_id,s.day_number,
-                          s.stop_order,s.notes_by_locale
+                          s.stop_order,s.notes_by_locale,s.source_snapshot
                    FROM travel.itinerary_stops s WHERE s.itinerary_id=%s
                    ORDER BY s.day_number,s.stop_order""",
                 (itinerary_id,),
             ).fetchall()
-            return {**row, "stops": stops}
+            return {**row, "stops": stops, "supplemental_stops": row.get("supplemental_stops") or []}
 
     def update_itinerary(
         self,
@@ -1057,10 +1061,12 @@ class TravelerRepository:
         expected_revision: int,
         title_by_locale: dict[str, str],
         stops: list[dict[str, Any]],
+        supplemental_stops: list[dict[str, Any]] | None = None,
+        new_source_snapshots: dict[str, dict[str, Any]] | None = None,
     ) -> None:
         with self.connection() as conn, conn.transaction():
             row = conn.execute(
-                """SELECT i.trip_id,i.revision,i.day_count,t.user_id
+                """SELECT i.trip_id,i.revision,i.day_count,i.supplemental_stops,t.user_id
                    FROM travel.itineraries i JOIN travel.trips t USING(trip_id)
                    WHERE i.itinerary_id=%s AND t.user_id=%s FOR UPDATE OF i,t""",
                 (itinerary_id, user_id),
@@ -1070,6 +1076,24 @@ class TravelerRepository:
             if row["revision"] != expected_revision:
                 raise TravelerConflict
             if any(stop["day_number"] > row["day_count"] for stop in stops):
+                raise TravelerInvalidState
+            existing_supplemental = row.get("supplemental_stops") or []
+            desired_supplemental = existing_supplemental if supplemental_stops is None else supplemental_stops
+            canonical_positions = {(stop["day_number"], stop["stop_order"]) for stop in stops}
+            combined_positions = set(canonical_positions)
+            for stop in desired_supplemental:
+                position = (stop["day_number"], stop["stop_order"])
+                if position in combined_positions or stop["day_number"] > row["day_count"]:
+                    raise TravelerInvalidState
+                combined_positions.add(position)
+            if len(stops) + len(desired_supplemental) > 1000 or any(
+                sum(1 for day, _ in combined_positions if day == day_number) > 50
+                for day_number in range(1, row["day_count"] + 1)
+            ):
+                raise TravelerInvalidState
+            if desired_supplemental and not stops:
+                raise TravelerInvalidState
+            if not stops:
                 raise TravelerInvalidState
             ids = [stop["recommendation_id"] for stop in stops]
             if len(set(ids)) != len(ids):
@@ -1085,12 +1109,54 @@ class TravelerRepository:
                 raise TravelerInvalidState
             for stop in stops:
                 stop["destination_id"] = str(by_id[str(stop["recommendation_id"])]["destination_id"])
-            conn.execute("DELETE FROM travel.itinerary_stops WHERE itinerary_id=%s", (itinerary_id,))
-            self._insert_stops(conn, itinerary_id, stops)
+            old_snapshots = conn.execute(
+                "SELECT itinerary_stop_id,recommendation_id,source_snapshot FROM travel.itinerary_stops WHERE itinerary_id=%s",
+                (itinerary_id,),
+            ).fetchall()
+            existing_by_recommendation = {str(item["recommendation_id"]): item for item in old_snapshots}
+            desired_recommendations = {str(stop["recommendation_id"]) for stop in stops}
+            for stop in stops:
+                rec_id = str(stop["recommendation_id"])
+                if rec_id in existing_by_recommendation:
+                    conn.execute(
+                        """UPDATE travel.itinerary_stops SET day_number=%s,stop_order=%s,notes_by_locale=%s
+                           WHERE itinerary_stop_id=%s AND itinerary_id=%s""",
+                        (stop["day_number"], stop["stop_order"], Jsonb(stop.get("notes_by_locale", {})),
+                         existing_by_recommendation[rec_id]["itinerary_stop_id"], itinerary_id),
+                    )
+                else:
+                    self._insert_stops(conn, itinerary_id, [stop], new_source_snapshots or {})
+            removed = [item["itinerary_stop_id"] for item in old_snapshots
+                       if str(item["recommendation_id"]) not in desired_recommendations]
+            if removed:
+                conn.execute(
+                    "DELETE FROM travel.itinerary_stops WHERE itinerary_id=%s AND itinerary_stop_id=ANY(%s)",
+                    (itinerary_id, removed),
+                )
+            normalized_supplemental = []
+            existing_ids = {str(item.get("supplemental_stop_id")): item for item in existing_supplemental}
+            for item in desired_supplemental:
+                stop_id = str(item.get("supplemental_stop_id") or uuid4())
+                previous = existing_ids.get(stop_id)
+                if item.get("supplemental_stop_id") and previous is None:
+                    raise TravelerInvalidState
+                normalized_item = {
+                    "supplemental_stop_id": stop_id,
+                    "name": item["name"],
+                    "day_number": item["day_number"],
+                    "stop_order": item["stop_order"],
+                    "source_kind": "traveler_entered",
+                    "verification_status": "unverified",
+                    "notes_by_locale": item.get("notes_by_locale", {}),
+                }
+                if previous and isinstance(previous.get("created_at"), str):
+                    normalized_item["created_at"] = previous["created_at"]
+                normalized_supplemental.append(normalized_item)
             conn.execute(
-                """UPDATE travel.itineraries SET title_by_locale=%s,title=%s,revision=revision+1,
+                """UPDATE travel.itineraries SET title_by_locale=%s,title=%s,supplemental_stops=%s,revision=revision+1,
                    itinerary_status='edited',updated_at=NOW() WHERE itinerary_id=%s AND revision=%s""",
-                (Jsonb(title_by_locale), next(iter(title_by_locale.values()), "Trip plan"), itinerary_id, expected_revision),
+                (Jsonb(title_by_locale), next(iter(title_by_locale.values()), "Trip plan"),
+                 Jsonb(normalized_supplemental), itinerary_id, expected_revision),
             )
 
 

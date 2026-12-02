@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+from datetime import datetime, timezone
 from collections.abc import Callable, Sequence
 from typing import Annotated, Any
 from uuid import UUID
@@ -15,6 +16,7 @@ from app.modules.catalog.repository import (
     CatalogueUnavailableError,
 )
 from app.modules.catalog.schemas import ProductionDestinationItem
+from app.modules.catalog.alias_manifest import normalize_alias
 from app.modules.identity.authorization import Principal, get_principal
 from app.modules.itinerary.service import generate_itinerary
 from app.modules.recommendation.contracts import EvidenceSource
@@ -69,6 +71,7 @@ from app.modules.trip.schemas import (
     StartConversationResponse,
     TripDeleteResponse,
     TripResponse,
+    SupplementalStopEdit,
     UpdateItineraryRequest,
     UpdateProvisionalItineraryRequest,
 )
@@ -613,7 +616,7 @@ def get_latest_recommendations(
                 items=[],
             )
             return _recommendation_response(outcome, {}, request_id, trip["version"], {})
-        outcome, by_id, recommendation_ids, persisted_scores = _current_recommendations(
+        outcome, by_id, recommendation_ids, persisted_scores, _evidence = _current_recommendations(
             settings, repository, principal.user_id, trip_id, request_id
         )
         return _recommendation_response(
@@ -639,7 +642,7 @@ def _current_recommendations(
     user_id: UUID,
     trip_id: UUID,
     request_id: UUID,
-) -> tuple[Any, dict[str, ProductionDestinationItem], dict[str, UUID], dict[str, list[dict[str, Any]]]]:
+) -> tuple[Any, dict[str, ProductionDestinationItem], dict[str, UUID], dict[str, list[dict[str, Any]]], dict[str, list[dict[str, Any]]]]:
     context = repository.recommendation_context(user_id, trip_id, request_id)
     if context is None:
         raise TravelerConflict
@@ -652,11 +655,16 @@ def _current_recommendations(
     persisted_scores = {
         str(row["destination_id"]): row.get("score_components", []) for row in context["items"]
     }
+    evidence = {
+        str(row["destination_id"]): row.get("evidence", [])
+        for row in context["items"]
+        if isinstance(row.get("evidence"), list)
+    }
     if outcome.status != "available" or not outcome.items:
         raise TravelerInvalidState
     if any(item.destination_id not in rec_ids for item in outcome.items):
         raise TravelerConflict
-    return outcome, by_id, rec_ids, persisted_scores
+    return outcome, by_id, rec_ids, persisted_scores, evidence
 
 
 _ITINERARY_TITLES = {
@@ -699,7 +707,7 @@ def create_itinerary(
             return _error(409, "trip_duration_not_confirmed")
         if body.day_count > confirmed_duration:
             return _error(409, "itinerary_exceeds_confirmed_duration")
-        outcome, by_id, rec_ids, _persisted_scores = _current_recommendations(
+        outcome, by_id, rec_ids, _persisted_scores, evidence = _current_recommendations(
             settings, repository, principal.user_id, trip_id, body.recommendation_request_id
         )
         geography = {
@@ -726,6 +734,17 @@ def create_itinerary(
             day_count=draft.day_count,
             title_by_locale=_ITINERARY_TITLES,
             stops=_draft_stops(draft, rec_ids),
+            source_snapshots={
+                str(rec_ids[destination_id]): {
+                    "canonical_name": item.canonical_name,
+                    "localized_names": item.localized_names,
+                    "source_references": evidence.get(destination_id, []),
+                    "source_kind": "catalogue_published",
+                    "current_publication_status": "published",
+                    "captured_at": datetime.now(timezone.utc).isoformat(),
+                }
+                for destination_id, item in by_id.items() if destination_id in rec_ids
+            },
         )
         result = repository.itinerary(principal.user_id, itinerary_id)
         if result is None:
@@ -745,36 +764,83 @@ def create_itinerary(
 
 def _enrich_itinerary(
     row: dict[str, Any],
-    by_id: dict[str, ProductionDestinationItem],
+    by_id: dict[str, ProductionDestinationItem] | None,
     warning_codes: list[str] | None = None,
 ) -> dict[str, Any]:
     enriched_stops = []
     for stop in row["stops"]:
-        destination = by_id.get(str(stop["destination_id"]))
-        if destination is None:
-            raise TravelerConflict
+        destination = (by_id or {}).get(str(stop["destination_id"]))
+        snapshot = stop.get("source_snapshot") if isinstance(stop.get("source_snapshot"), dict) else {}
+        status = "published" if destination is not None else ("withdrawn" if by_id is not None else "unavailable")
+        if not snapshot:
+            status = "legacy_snapshot_missing"
+        canonical_name = snapshot.get("canonical_name") or (destination.canonical_name if destination else "")
+        localized_names = snapshot.get("localized_names") or (destination.localized_names if destination else {})
+        source_references = snapshot.get("source_references", [])
         enriched_stops.append({
-            **stop,
+            **{key: value for key, value in stop.items() if key != "source_snapshot"},
             "destination_id": str(stop["destination_id"]),
-            "localized_names": destination.localized_names,
-            "canonical_name": destination.canonical_name,
+            "localized_names": localized_names,
+            "canonical_name": canonical_name or "Published destination (legacy record)",
+            "source_kind": "catalogue_published",
+            "source_references": source_references if isinstance(source_references, list) else [],
+            "source_checked_at": snapshot.get("captured_at"),
+            "current_publication_status": status,
         })
-    planned_days = {stop["day_number"] for stop in enriched_stops}
+    supplemental = []
+    for stop in row.get("supplemental_stops", []):
+        if not isinstance(stop, dict):
+            continue
+        supplemental.append({**stop, "source_kind": "traveler_entered", "verification_status": "unverified"})
+    combined = [
+        {"stop_key": f"catalogue:{stop['itinerary_stop_id']}", "stop_type": "catalogue",
+         "day_number": stop["day_number"], "stop_order": stop["stop_order"],
+         "source_kind": "catalogue_published", "name": stop["canonical_name"],
+         "verification_status": {
+             "published": "published_identity_not_operationally_verified",
+             "withdrawn": "withdrawn", "unavailable": "unavailable",
+             "legacy_snapshot_missing": "legacy_snapshot_missing",
+         }[stop["current_publication_status"]],
+         "destination_id": stop["destination_id"], "recommendation_id": stop["recommendation_id"],
+         "source_references": stop["source_references"], "notes_by_locale": stop["notes_by_locale"]}
+        for stop in enriched_stops
+    ] + [
+        {"stop_key": f"supplemental:{stop['supplemental_stop_id']}", "stop_type": "supplemental",
+         "day_number": stop["day_number"], "stop_order": stop["stop_order"],
+         "source_kind": "traveler_entered", "name": stop["name"],
+         "verification_status": "unverified", "notes_by_locale": stop["notes_by_locale"]}
+        for stop in supplemental
+    ]
+    combined.sort(key=lambda stop: (stop["day_number"], stop["stop_order"]))
+    planned_days = {stop["day_number"] for stop in combined}
     unplanned_days = [day for day in range(1, row["day_count"] + 1) if day not in planned_days]
     warnings = set(warning_codes or [])
     warnings.update({"approximate_order_only", "no_hours_or_routes_inferred"})
-    if any(by_id[str(stop["destination_id"])].latitude is None for stop in enriched_stops):
+    if any((by_id or {}).get(str(stop["destination_id"])) is not None and (by_id or {})[str(stop["destination_id"])].latitude is None for stop in enriched_stops):
         warnings.add("stop_location_unknown")
-    located = [by_id[str(stop["destination_id"])] for stop in enriched_stops if by_id[str(stop["destination_id"])].latitude is not None]
+    located = [(by_id or {})[str(stop["destination_id"])] for stop in enriched_stops if str(stop["destination_id"]) in (by_id or {}) and (by_id or {})[str(stop["destination_id"])].latitude is not None]
     if len(located) > 1:
         warnings.add("geodesic_grouping_heuristic_only")
     if any(item.coordinate_role in {"property_reference", "representative_point"} for item in located):
         warnings.add("position_not_entrance")
     if unplanned_days:
         warnings.add("some_days_unplanned_insufficient_candidates")
+    if supplemental:
+        information_status = "mixed_unverified"
+    elif any(stop["current_publication_status"] == "withdrawn" for stop in enriched_stops):
+        information_status = "catalogue_changed"
+    elif by_id is None:
+        information_status = "catalogue_unavailable"
+    elif any(stop["current_publication_status"] == "legacy_snapshot_missing" for stop in enriched_stops):
+        information_status = "legacy_snapshot_unavailable"
+    else:
+        information_status = "published_identity_not_operationally_verified"
     return {
         **{key: value for key, value in row.items() if key != "user_id"},
         "stops": enriched_stops,
+        "supplemental_stops": supplemental,
+        "combined_stops": combined,
+        "information_status": information_status,
         "status": "partial" if unplanned_days else "complete",
         "unplanned_days": unplanned_days,
         "warning_codes": sorted(warnings),
@@ -803,7 +869,13 @@ def get_itinerary(
         by_id = {item.destination_id: item for item in candidates}
         return _enrich_itinerary(result, by_id)
     except CatalogueUnavailableError:
-        return _error(503, "catalogue_unavailable")
+        try:
+            result = repository.itinerary(principal.user_id, itinerary_id)
+            if result is None:
+                return _owner_missing()
+            return _enrich_itinerary(result, None)
+        except Exception:
+            return _error(503, "catalogue_unavailable")
     except TravelerConflict:
         return _error(409, "itinerary_evidence_stale")
     except Exception:
@@ -834,7 +906,7 @@ def update_itinerary(
         if existing["day_count"] > confirmed_duration:
             return _error(409, "itinerary_exceeds_confirmed_duration")
         # Revalidate every referenced destination against the current publication view.
-        outcome, by_id, current_rec_ids, _persisted_scores = _current_recommendations(
+        outcome, by_id, current_rec_ids, _persisted_scores, evidence = _current_recommendations(
             settings, repository, principal.user_id, existing["trip_id"],
             existing["recommendation_request_id"],
         )
@@ -851,12 +923,45 @@ def update_itinerary(
                 "stop_order": stop.stop_order,
                 "notes_by_locale": stop.notes_by_locale,
             })
+        supplemental = None if body.supplemental_stops is None else [
+            {
+                "supplemental_stop_id": stop.supplemental_stop_id,
+                "name": stop.name,
+                "day_number": stop.day_number,
+                "stop_order": stop.stop_order,
+                "notes_by_locale": stop.notes_by_locale,
+            }
+            for stop in body.supplemental_stops
+        ]
+        if supplemental is not None:
+            canonical_names = {
+                normalize_alias(by_id[item["destination_id"]].canonical_name)
+                for item in stops if item["destination_id"] in by_id
+            }
+            seen_names: set[str] = set()
+            for item in supplemental:
+                normalized = normalize_alias(item["name"])
+                if not normalized or normalized in canonical_names or normalized in seen_names:
+                    return _error(409, "duplicate_itinerary_place")
+                seen_names.add(normalized)
         repository.update_itinerary(
             user_id=principal.user_id,
             itinerary_id=itinerary_id,
             expected_revision=body.expected_revision,
             title_by_locale=body.title_by_locale,
             stops=stops,
+            supplemental_stops=supplemental,
+            new_source_snapshots={
+                str(current_rec_ids[destination_id]): {
+                    "canonical_name": item.canonical_name,
+                    "localized_names": item.localized_names,
+                    "source_references": evidence.get(destination_id, []),
+                    "source_kind": "catalogue_published",
+                    "current_publication_status": "published",
+                    "captured_at": datetime.now(timezone.utc).isoformat(),
+                }
+                for destination_id, item in by_id.items() if destination_id in current_rec_ids
+            },
         )
         result = repository.itinerary(principal.user_id, itinerary_id)
         if result is None:

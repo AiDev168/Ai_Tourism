@@ -17,7 +17,7 @@ import { TravelerCompanyResponses } from './TravelerCompanyResponses';
 import { deviceCalendarDate } from './jalaliDate';
 import {
   travelerApi, TravelerApiError, parseRetrievalEvidence, type ConversationRecord, type ConversationSummary,
-  type ItineraryRecord, type ItineraryStop, type ProvisionalDay, type ProvisionalItinerary, type ProvisionalStop,
+  type ItineraryRecord, type ItineraryStop, type SupplementalItineraryStop, type ProvisionalDay, type ProvisionalItinerary, type ProvisionalStop,
   type RecommendationResult, type RequirementConsentDecision,
   type RequirementFieldCode, type TripRecord,
 } from './travelerApi';
@@ -293,14 +293,6 @@ function consentIsComplete(
   });
 }
 
-function assignStopToDay(stops: ItineraryStop[], recommendationId: string, nextDay: number): ItineraryStop[] {
-  const moving = stops.find(stop => stop.recommendation_id === recommendationId);
-  if (!moving || moving.day_number === nextDay) return stops;
-  const previousDay = moving.day_number;
-  const next = stops.map(stop => stop.recommendation_id === recommendationId ? { ...stop, day_number: nextDay } : stop);
-  return normalizeDayOrders(next, [previousDay, nextDay]);
-}
-
 function normalizeDayOrders(stops: ItineraryStop[], days: number[]): ItineraryStop[] {
   const next = stops.slice();
   for (const day of new Set(days)) {
@@ -383,6 +375,8 @@ export function TravelerJourney({ locale, session, online, requirements, autoSta
   const [newProvisionalStop, setNewProvisionalStop] = useState('');
   const [itinerary, setItinerary] = useState<ItineraryRecord | null>(null);
   const [editableStops, setEditableStops] = useState<ItineraryStop[]>([]);
+  const [editableSupplementalStops, setEditableSupplementalStops] = useState<Array<Omit<SupplementalItineraryStop, 'supplemental_stop_id'> & { supplemental_stop_id?: string }>>([]);
+  const [newManualStop, setNewManualStop] = useState('');
   const [dayCount, setDayCount] = useState(1);
   const [itineraryDirty, setItineraryDirty] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -456,7 +450,9 @@ export function TravelerJourney({ locale, session, online, requirements, autoSta
   const dayCountValid = Number.isInteger(dayCount) && dayCount >= 1 && dayCount <= 365
     && requestedTripDays !== null && dayCount <= requestedTripDays;
   const dayNumbers = Array.from({ length: dayCountValid ? dayCount : 0 }, (_, index) => index + 1);
-  const locallyUnplannedDays = dayNumbers.filter(day => !editableStops.some(stop => stop.day_number === day));
+  const locallyUnplannedDays = dayNumbers.filter(day =>
+    !editableStops.some(stop => stop.day_number === day)
+    && !editableSupplementalStops.some(stop => stop.day_number === day));
   const displayedItineraryStatus = itineraryDirty
     ? !dayCountValid || locallyUnplannedDays.length ? 'partial' : 'complete'
     : itinerary?.status;
@@ -960,8 +956,8 @@ export function TravelerJourney({ locale, session, online, requirements, autoSta
       setProvisionalCandidate(null);
       if (trip.latest_itinerary_id) {
         const saved = await travelerApi.getItinerary(trip.latest_itinerary_id);
-        setItinerary(saved); setEditableStops(saved.stops.slice()); setDayCount(saved.day_count); setItineraryDirty(false);
-      } else { setItinerary(null); setEditableStops([]); setDayCount(tripDayCount(trip, parsed) ?? 1); setItineraryDirty(false); }
+        setItinerary(saved); setEditableStops(saved.stops.slice()); setEditableSupplementalStops(saved.supplemental_stops ?? []); setDayCount(saved.day_count); setItineraryDirty(false);
+      } else { setItinerary(null); setEditableStops([]); setEditableSupplementalStops([]); setDayCount(tripDayCount(trip, parsed) ?? 1); setItineraryDirty(false); }
       setDirty(false);
     } catch (value) { applyFailure(value); }
     finally { setBusy(false); }
@@ -1330,7 +1326,7 @@ export function TravelerJourney({ locale, session, online, requirements, autoSta
           day_count: dayCount,
           locale,
         });
-        setItinerary(saved); setEditableStops(saved.stops.slice()); setDayCount(saved.day_count);
+        setItinerary(saved); setEditableStops(saved.stops.slice()); setEditableSupplementalStops(saved.supplemental_stops ?? []); setDayCount(saved.day_count);
         setItineraryDirty(false); setStatus(copy.itinerarySaved);
         setActiveTrip(await travelerApi.getTrip(currentTrip.trip_id));
         return;
@@ -1421,8 +1417,15 @@ export function TravelerJourney({ locale, session, online, requirements, autoSta
           stop_order: stop.stop_order,
           notes_by_locale: stop.notes_by_locale,
         })),
+        supplemental_stops: editableSupplementalStops.map(stop => ({
+          ...(stop.supplemental_stop_id ? { supplemental_stop_id: stop.supplemental_stop_id } : {}),
+          name: stop.name,
+          day_number: stop.day_number,
+          stop_order: stop.stop_order,
+          notes_by_locale: stop.notes_by_locale,
+        })),
       });
-      setItinerary(saved); setEditableStops(saved.stops.slice()); setItineraryDirty(false); setStatus(copy.itinerarySaved);
+      setItinerary(saved); setEditableStops(saved.stops.slice()); setEditableSupplementalStops(saved.supplemental_stops ?? []); setItineraryDirty(false); setStatus(copy.itinerarySaved);
     } catch (value) { applyFailure(value); }
     finally { setBusy(false); }
   };
@@ -1452,9 +1455,9 @@ export function TravelerJourney({ locale, session, online, requirements, autoSta
   const appendStop = (recommendationId: string) => {
     const item = recommendations?.items.find(result => result.recommendation_id === recommendationId);
     if (!item || editableStops.length >= 1_000) return;
-    const day = dayNumbers.find(candidateDay => editableStops.filter(stop => stop.day_number === candidateDay).length < 50);
+    const day = dayNumbers.find(candidateDay => [...editableStops, ...editableSupplementalStops].filter(stop => stop.day_number === candidateDay).length < 50);
     if (day === undefined) return;
-    const stopOrder = editableStops.filter(stop => stop.day_number === day).length + 1;
+    const stopOrder = [...editableStops, ...editableSupplementalStops].filter(stop => stop.day_number === day).length + 1;
     setEditableStops(stops => normalizeDayOrders([...stops, {
       recommendation_id: item.recommendation_id, destination_id: item.destination_id,
       canonical_name: item.canonical_name, localized_names: item.localized_names,
@@ -1465,16 +1468,32 @@ export function TravelerJourney({ locale, session, online, requirements, autoSta
   };
 
   const moveStop = (day: number, recommendationId: string, delta: number) => {
-    setEditableStops(stops => {
-      const dayStops = stops.filter(stop => stop.day_number === day).sort((a, b) => a.stop_order - b.stop_order);
-      const index = dayStops.findIndex(stop => stop.recommendation_id === recommendationId);
-      const target = index + delta;
-      if (index < 0 || target < 0 || target >= dayStops.length) return stops;
-      [dayStops[index], dayStops[target]] = [dayStops[target], dayStops[index]];
-      const order = new Map(dayStops.map((stop, position) => [stop.recommendation_id, position + 1]));
-      return stops.map(stop => stop.day_number === day ? { ...stop, stop_order: order.get(stop.recommendation_id) ?? stop.stop_order } : stop);
-    });
+    const combined = [
+      ...editableStops.filter(stop => stop.day_number === day).map(stop => ({ kind: 'catalogue' as const, key: stop.recommendation_id, order: stop.stop_order })),
+      ...editableSupplementalStops.filter(stop => stop.day_number === day).map(stop => ({ kind: 'manual' as const, key: stop.supplemental_stop_id ?? `${stop.day_number}:${stop.stop_order}:${stop.name}`, order: stop.stop_order })),
+    ].sort((a, b) => a.order - b.order);
+    const index = combined.findIndex(stop => stop.kind === 'catalogue' && stop.key === recommendationId);
+    const target = index + delta;
+    if (index < 0 || target < 0 || target >= combined.length) return;
+    [combined[index], combined[target]] = [combined[target], combined[index]];
+    const order = new Map(combined.map((stop, position) => [`${stop.kind}:${stop.key}`, position + 1]));
+    setEditableStops(stops => stops.map(stop => stop.day_number === day
+      ? { ...stop, stop_order: order.get(`catalogue:${stop.recommendation_id}`) ?? stop.stop_order } : stop));
+    setEditableSupplementalStops(stops => stops.map(stop => stop.day_number === day
+      ? { ...stop, stop_order: order.get(`manual:${stop.supplemental_stop_id ?? `${stop.day_number}:${stop.stop_order}:${stop.name}`}`) ?? stop.stop_order } : stop));
     setItineraryDirty(true);
+  };
+
+  const addManualItineraryStop = (day: number) => {
+    const name = newManualStop.trim();
+    if (!name || name.length > 200 || editableStops.length + editableSupplementalStops.length >= 1000) return;
+    const existing = [...editableStops, ...editableSupplementalStops].filter(stop => stop.day_number === day);
+    if (existing.length >= 50) return;
+    setEditableSupplementalStops(stops => [...stops, {
+      name, day_number: day, stop_order: existing.length + 1, notes_by_locale: {},
+      source_kind: 'traveler_entered', verification_status: 'unverified',
+    }]);
+    setNewManualStop(''); setItineraryDirty(true);
   };
 
   return (
@@ -2049,7 +2068,7 @@ export function TravelerJourney({ locale, session, online, requirements, autoSta
 
       {itinerary && <section className="saved-itinerary" aria-labelledby="saved-itinerary-title">
         <h3 id="saved-itinerary-title">{copy.itineraryTitle}</h3>
-        <p className="destination-provenance" role="note">{copy.provenanceCataloguePlan}</p>
+        <p className="destination-provenance" role="note">{editableSupplementalStops.length ? copy.provenanceMixedPlan : copy.provenanceCataloguePlan}</p>
         <p className={`itinerary-coverage itinerary-coverage-${displayedItineraryStatus ?? 'partial'}`} role="status">
           {displayedItineraryStatus === 'complete' ? copy.itineraryComplete : copy.itineraryPartial}
         </p>
@@ -2058,20 +2077,25 @@ export function TravelerJourney({ locale, session, online, requirements, autoSta
         <div className="saved-itinerary-days">
           {dayNumbers.map(day => {
             const dayStops = editableStops.filter(stop => stop.day_number === day).sort((a, b) => a.stop_order - b.stop_order);
+            const manualStops = editableSupplementalStops.filter(stop => stop.day_number === day).sort((a, b) => a.stop_order - b.stop_order);
             return <section className="itinerary-day" key={day} aria-labelledby={`itinerary-day-${day}`}>
               <h4 id={`itinerary-day-${day}`}>{copy.day} {formatNumber(locale, day)}</h4>
-              {(dayStops.length === 0 || (!itineraryDirty && itinerary.unplanned_days.includes(day))) && <p className="unplanned-day" role="status">{copy.unplannedDay}</p>}
+              {(dayStops.length + manualStops.length === 0 || (!itineraryDirty && itinerary.unplanned_days.includes(day))) && <p className="unplanned-day" role="status">{copy.unplannedDay}</p>}
               <div className="saved-itinerary-stops">
                 {dayStops.map((stop, index) => <article className="saved-stop" key={stop.recommendation_id}>
                   <h5 dir="auto">{stop.localized_names?.[locale] ?? stop.canonical_name ?? stop.name ?? ''}</h5>
                   <p className="destination-provenance" role="note">{copy.provenanceCatalogueStop}</p>
+                  {stop.current_publication_status === 'withdrawn' && <p className="itinerary-warning" role="status">{copy.provenanceWithdrawn}</p>}
                   <LocationReference locale={locale} coordinate={catalogueDestinations.find(destination => destination.destinationId === stop.destination_id)?.coordinate} />
                   <label htmlFor={`stop-day-${stop.recommendation_id}`}>{copy.dayCount}</label>
                   <select id={`stop-day-${stop.recommendation_id}`} value={stop.day_number} onChange={event => {
                     const newDay = Number(event.target.value);
-                    setEditableStops(stops => assignStopToDay(stops, stop.recommendation_id, newDay));
+                    const targetOrder = [...editableStops, ...editableSupplementalStops]
+                      .filter(item => item.day_number === newDay && !("recommendation_id" in item && item.recommendation_id === stop.recommendation_id)).length + 1;
+                    setEditableStops(stops => stops.map(item => item.recommendation_id === stop.recommendation_id
+                      ? { ...item, day_number: newDay, stop_order: targetOrder } : item));
                     setItineraryDirty(true);
-                  }}>{dayNumbers.map(optionDay => <option value={optionDay} key={optionDay} disabled={optionDay !== stop.day_number && editableStops.filter(other => other.day_number === optionDay).length >= 50}>{copy.day} {formatNumber(locale, optionDay)}</option>)}</select>
+                  }}>{dayNumbers.map(optionDay => <option value={optionDay} key={optionDay} disabled={optionDay !== stop.day_number && [...editableStops, ...editableSupplementalStops].filter(other => other.day_number === optionDay).length >= 50}>{copy.day} {formatNumber(locale, optionDay)}</option>)}</select>
                   <label htmlFor={`stop-note-${stop.recommendation_id}`}>{copy.noteLabel}</label>
                   <textarea id={`stop-note-${stop.recommendation_id}`} dir="auto" value={stop.notes_by_locale[locale] ?? ''} onChange={event => {
                     setEditableStops(stops => stops.map(item => item.recommendation_id === stop.recommendation_id
@@ -2087,6 +2111,31 @@ export function TravelerJourney({ locale, session, online, requirements, autoSta
                     }} className="danger">{copy.removeStop}</button>
                   </div>
                 </article>)}
+                {manualStops.map(stop => <article className="saved-stop supplemental-stop" key={stop.supplemental_stop_id ?? `${stop.day_number}-${stop.stop_order}-${stop.name}`}>
+                  <label htmlFor={`manual-stop-name-${stop.supplemental_stop_id ?? stop.stop_order}`}>{copy.manualStopName}</label>
+                  <input id={`manual-stop-name-${stop.supplemental_stop_id ?? stop.stop_order}`} dir="auto" maxLength={200} value={stop.name}
+                    onChange={event => { setEditableSupplementalStops(stops => stops.map(item => item === stop ? { ...item, name: event.target.value } : item)); setItineraryDirty(true); }} />
+                  <p className="destination-provenance" role="note">{copy.provenanceTravelerStop}</p>
+                  <label htmlFor={`manual-stop-day-${stop.supplemental_stop_id ?? stop.stop_order}`}>{copy.dayCount}</label>
+                  <select id={`manual-stop-day-${stop.supplemental_stop_id ?? stop.stop_order}`} value={stop.day_number} onChange={event => {
+                    const targetDay = Number(event.target.value);
+                    const targetOrder = [...editableStops, ...editableSupplementalStops].filter(item => item.day_number === targetDay).length + 1;
+                    setEditableSupplementalStops(items => items.map(item => item === stop ? { ...item, day_number: targetDay, stop_order: targetOrder } : item));
+                    setItineraryDirty(true);
+                  }}>{dayNumbers.map(optionDay => <option key={optionDay} value={optionDay}>{copy.day} {formatNumber(locale, optionDay)}</option>)}</select>
+                  <label htmlFor={`manual-stop-order-${stop.supplemental_stop_id ?? stop.stop_order}`}>{copy.moveLater}</label>
+                  <input id={`manual-stop-order-${stop.supplemental_stop_id ?? stop.stop_order}`} type="number" min={1} max={50} value={stop.stop_order}
+                    onChange={event => { const order = Number(event.target.value); setEditableSupplementalStops(items => items.map(item => item === stop ? { ...item, stop_order: order } : item)); setItineraryDirty(true); }} />
+                  <label htmlFor={`manual-stop-note-${stop.supplemental_stop_id ?? stop.stop_order}`}>{copy.noteLabel}</label>
+                  <textarea id={`manual-stop-note-${stop.supplemental_stop_id ?? stop.stop_order}`} dir="auto" value={stop.notes_by_locale[locale] ?? ''}
+                    onChange={event => { setEditableSupplementalStops(items => items.map(item => item === stop ? { ...item, notes_by_locale: { ...item.notes_by_locale, [locale]: event.target.value } } : item)); setItineraryDirty(true); }} />
+                  <button type="button" className="danger" onClick={() => { setEditableSupplementalStops(items => items.filter(item => item !== stop)); setItineraryDirty(true); }}>{copy.removeStop}</button>
+                </article>)}
+        </div>
+              <div className="add-itinerary-stop">
+                <label htmlFor={`manual-place-${day}`}>{copy.manualStopName}</label>
+                <input id={`manual-place-${day}`} dir="auto" maxLength={200} value={newManualStop} onChange={event => setNewManualStop(event.target.value)} />
+                <button type="button" onClick={() => addManualItineraryStop(day)} disabled={!newManualStop.trim() || dayStops.length + manualStops.length >= 50 || editableStops.length + editableSupplementalStops.length >= 1000}>{copy.addManualStop}</button>
               </div>
             </section>;
           })}
@@ -2098,7 +2147,7 @@ export function TravelerJourney({ locale, session, online, requirements, autoSta
             {recommendations.items.filter(item => !editableStops.some(stop => stop.recommendation_id === item.recommendation_id)).map(item => <option key={item.recommendation_id} value={item.recommendation_id}>{item.localized_names[locale] ?? item.canonical_name}</option>)}
           </select>
         </div>}
-        <button type="button" className="primary itinerary-save-action" onClick={() => void saveItinerary()} disabled={busy || !online || editableStops.length > 1_000 || editableStops.some(stop => editableStops.filter(other => other.day_number === stop.day_number).length > 50)}>{copy.saveItinerary}</button>
+        <button type="button" className="primary itinerary-save-action" onClick={() => void saveItinerary()} disabled={busy || !online || editableStops.length + editableSupplementalStops.length > 1_000 || dayNumbers.some(day => [...editableStops, ...editableSupplementalStops].filter(stop => stop.day_number === day).length > 50)}>{copy.saveItinerary}</button>
       </section>}
 
       {provisionalItinerary && <section className="saved-itinerary provisional-itinerary" aria-labelledby="provisional-itinerary-title">

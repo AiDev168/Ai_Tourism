@@ -16,8 +16,8 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts/ops"))
 
 from check_rahgard_v2_ledger import (  # noqa: E402
-    CURRENT_TARGET_NUMBERS, check_current_0028_snapshot, check_current_snapshot,
-    current_migration_blobs,
+    CURRENT_TARGET_NUMBERS, check_current_0028_snapshot, check_current_0030_snapshot,
+    check_current_snapshot, current_migration_blobs,
 )
 from capture_rahgard_0023_backup import MAX_ENCRYPTED_BYTES, REMOTE, _private_paths  # noqa: E402
 from rehearse_rahgard_v2_migrations import (  # noqa: E402
@@ -29,6 +29,7 @@ from transfer_rahgard_host_backup import validate_bundle  # noqa: E402
 
 
 SNAPSHOT = ROOT / "docs/operations/evidence/issue27/R3-live-snapshot-2026-11-25.json"
+SNAPSHOT_0030 = ROOT / "docs/operations/evidence/issue27/live-before-g2a-0031.json"
 
 
 def _source_sha() -> str:
@@ -37,6 +38,10 @@ def _source_sha() -> str:
 
 def _manifest() -> dict:
     return json.loads(SNAPSHOT.read_text(encoding="utf-8"))
+
+
+def _manifest_0030() -> dict:
+    return json.loads(SNAPSHOT_0030.read_text(encoding="utf-8"))
 
 
 def test_current_0023_snapshot_matches_exact_historical_ledger_and_pending_sql():
@@ -113,6 +118,24 @@ def test_0028_snapshot_rejects_mixed_images_and_ledger_drift():
     manifest["vps"]["database"]["migration_ledger"][-1]["sha256"] = "0" * 64
     with pytest.raises(ValueError, match="checksum differs"):
         check_current_snapshot(manifest, _source_sha())
+
+
+def test_current_0030_snapshot_accepts_exact_29_row_ledger_and_only_0031_pending():
+    report = check_current_0030_snapshot(_manifest_0030(), _source_sha())
+    assert report["verified_base_entries"] == 29
+    assert report["pending"][0]["id"] == "0031_mixed_itinerary_provenance"
+    assert len(report["pending"][0]["sha256"]) == 64
+
+
+def test_current_0030_snapshot_rejects_any_row_checksum_or_runtime_drift():
+    manifest = _manifest_0030()
+    manifest["vps"]["database"]["migration_ledger"][5]["sha256"] = "0" * 64
+    with pytest.raises(ValueError, match="checksum differs"):
+        check_current_0030_snapshot(manifest, _source_sha())
+    manifest = _manifest_0030()
+    manifest["vps"]["web_image"] = "rahgard-web:" + "f" * 40
+    with pytest.raises(ValueError, match="runtime image pair"):
+        check_current_0030_snapshot(manifest, _source_sha())
 
 
 def test_backup_stream_is_bound_to_exact_topology_and_read_only_snapshot():

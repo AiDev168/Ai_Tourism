@@ -38,6 +38,34 @@ def test_create_itinerary_request_supports_365_days_and_rejects_boolean_duration
         )
 
 
+def test_supplemental_stop_is_server_provenance_only_and_combined_positions_are_unique():
+    canonical = ItineraryStopEdit(
+        recommendation_id=uuid4(), day_number=1, stop_order=1, notes_by_locale={}
+    )
+    with pytest.raises(ValidationError):
+        UpdateItineraryRequest(
+            expected_revision=1,
+            stops=[canonical],
+            supplemental_stops=[{
+                "name": "Manual place", "day_number": 1, "stop_order": 2,
+                "source_kind": "ai_model_unverified",
+            }],
+        )
+    with pytest.raises(ValidationError):
+        UpdateItineraryRequest(
+            expected_revision=1,
+            stops=[canonical],
+            supplemental_stops=[{"name": "Manual place", "day_number": 1, "stop_order": 1}],
+        )
+    valid = UpdateItineraryRequest(
+        expected_revision=1,
+        stops=[canonical],
+        supplemental_stops=[{"name": "Manual place", "day_number": 2, "stop_order": 1}],
+    )
+    assert valid.supplemental_stops is not None
+    assert valid.supplemental_stops[0].name == "Manual place"
+
+
 def test_stop_edits_allow_full_day_range_but_bound_stop_order():
     stop = ItineraryStopEdit(recommendation_id=uuid4(), day_number=365, stop_order=50)
     assert (stop.day_number, stop.stop_order) == (365, 50)
@@ -224,7 +252,7 @@ def test_itinerary_does_not_geocode_or_treat_text_origin_as_a_coordinate(monkeyp
 
     monkeypatch.setattr(
         "app.api.traveler._current_recommendations",
-        lambda *args: (object(), {"1": destination}, {}, {}),
+        lambda *args: (object(), {"1": destination}, {}, {}, {}),
     )
     monkeypatch.setattr("app.api.traveler.generate_itinerary", capture_generator)
     monkeypatch.setattr("app.api.traveler._draft_stops", lambda _draft, _rec_ids: [])

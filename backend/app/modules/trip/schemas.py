@@ -156,10 +156,36 @@ class ItineraryStopEdit(StrictModel):
         return value
 
 
+class SupplementalStopEdit(StrictModel):
+    """Manual place input; provenance and stable ID are assigned by the server."""
+
+    supplemental_stop_id: UUID | None = None
+    name: str = Field(min_length=1, max_length=200)
+    day_number: StrictInt = Field(ge=1, le=365)
+    stop_order: StrictInt = Field(ge=1, le=50)
+    notes_by_locale: dict[Locale, str] = Field(default_factory=dict)
+
+    @field_validator("name")
+    @classmethod
+    def clean_manual_name(cls, value: str) -> str:
+        value = value.strip()
+        if not value or any(ord(char) < 32 for char in value):
+            raise ValueError("supplemental stop name is invalid")
+        return value
+
+    @field_validator("notes_by_locale")
+    @classmethod
+    def bounded_manual_notes(cls, value: dict[Locale, str]) -> dict[Locale, str]:
+        if any(len(note) > 2000 for note in value.values()):
+            raise ValueError("itinerary note is too long")
+        return value
+
+
 class UpdateItineraryRequest(StrictModel):
     expected_revision: int = Field(ge=1)
     title_by_locale: dict[Locale, str] = Field(default_factory=dict)
     stops: list[ItineraryStopEdit] = Field(max_length=1_000)
+    supplemental_stops: list[SupplementalStopEdit] | None = Field(default=None, max_length=1_000)
 
     @model_validator(mode="after")
     def bounded_unique_stop_positions(self) -> "UpdateItineraryRequest":
@@ -175,6 +201,20 @@ class UpdateItineraryRequest(StrictModel):
             recommendation_ids.add(stop.recommendation_id)
         if any(count > 50 for count in counts.values()):
             raise ValueError("an itinerary day cannot contain more than 50 stops")
+        if self.supplemental_stops is not None:
+            supplemental_ids: set[UUID] = set()
+            for stop in self.supplemental_stops:
+                counts[stop.day_number] = counts.get(stop.day_number, 0) + 1
+                position = (stop.day_number, stop.stop_order)
+                if position in positions:
+                    raise ValueError("combined itinerary stop positions must be unique")
+                positions.add(position)
+                if stop.supplemental_stop_id is not None:
+                    if stop.supplemental_stop_id in supplemental_ids:
+                        raise ValueError("supplemental stop ids must be unique")
+                    supplemental_ids.add(stop.supplemental_stop_id)
+            if any(count > 50 for count in counts.values()) or len(self.stops) + len(self.supplemental_stops) > 1_000:
+                raise ValueError("combined itinerary exceeds stop limits")
         return self
 
     @field_validator("title_by_locale")
@@ -462,6 +502,34 @@ class ItineraryStopResponse(StrictModel):
     notes_by_locale: dict[str, str]
     canonical_name: str
     localized_names: dict[str, str | None]
+    source_kind: Literal["catalogue_published"] = "catalogue_published"
+    source_references: list[dict[str, Any]] = Field(default_factory=list)
+    source_checked_at: datetime | None = None
+    current_publication_status: Literal["published", "withdrawn", "unavailable", "legacy_snapshot_missing"]
+
+
+class SupplementalStopResponse(StrictModel):
+    supplemental_stop_id: UUID
+    name: str
+    day_number: StrictInt = Field(ge=1, le=365)
+    stop_order: StrictInt = Field(ge=1, le=50)
+    notes_by_locale: dict[str, str]
+    source_kind: Literal["traveler_entered"] = "traveler_entered"
+    verification_status: Literal["unverified"] = "unverified"
+
+
+class CombinedItineraryStopResponse(StrictModel):
+    stop_key: str
+    stop_type: Literal["catalogue", "supplemental"]
+    day_number: StrictInt = Field(ge=1, le=365)
+    stop_order: StrictInt = Field(ge=1, le=50)
+    source_kind: Literal["catalogue_published", "traveler_entered"]
+    name: str
+    verification_status: Literal["published_identity_not_operationally_verified", "withdrawn", "unavailable", "legacy_snapshot_missing", "unverified"]
+    destination_id: str | None = None
+    recommendation_id: UUID | None = None
+    source_references: list[dict[str, Any]] = Field(default_factory=list)
+    notes_by_locale: dict[str, str] = Field(default_factory=dict)
 
 
 class ItineraryResponse(StrictModel):
@@ -476,11 +544,16 @@ class ItineraryResponse(StrictModel):
     warning_codes: list[str] = Field(default_factory=list, max_length=16)
     title_by_locale: dict[str, str]
     stops: list[ItineraryStopResponse]
+    supplemental_stops: list[SupplementalStopResponse] = Field(default_factory=list)
+    combined_stops: list[CombinedItineraryStopResponse] = Field(default_factory=list)
+    information_status: Literal["published_identity_not_operationally_verified", "mixed_unverified", "unverified", "legacy_snapshot_unavailable", "catalogue_changed", "catalogue_unavailable"] = "unverified"
     updated_at: datetime
 
     @model_validator(mode="after")
     def consistent_coverage(self) -> "ItineraryResponse":
-        planned_days = {stop.day_number for stop in self.stops}
+        planned_days = {stop.day_number for stop in self.stops} | {
+            stop.day_number for stop in self.supplemental_stops
+        }
         expected_unplanned = [
             day for day in range(1, self.day_count + 1) if day not in planned_days
         ]

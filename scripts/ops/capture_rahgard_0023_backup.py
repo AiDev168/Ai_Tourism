@@ -23,7 +23,11 @@ import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
-from check_rahgard_v2_ledger import check_current_0028_snapshot, check_current_snapshot
+from check_rahgard_v2_ledger import (
+    check_current_0028_snapshot,
+    check_current_0030_snapshot,
+    check_current_snapshot,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 SNAPSHOT = ROOT / "docs/operations/evidence/issue27/R3-live-snapshot-2026-11-25.json"
@@ -133,8 +137,12 @@ def capture(manifest: dict, source_sha: str, backup_dir: Path, key_dir: Path) ->
         check_current_0028_snapshot(manifest, source_sha)
         baseline = "0028"
         release_commit = manifest["vps"]["release_commit"]
+    elif ledger[-1]["migration_id"] == "0030_server_operator_provider_admin_grant":
+        check_current_0030_snapshot(manifest, source_sha)
+        baseline = "0030"
+        release_commit = manifest["vps"]["release_commit"]
     else:
-        raise ValueError("Backup snapshot must be the exact 0023 or 0028 ledger")
+        raise ValueError("Backup snapshot must match an exact supported 0023, 0028 or 0030 ledger")
     backup_dir, key_dir = _private_paths(backup_dir, key_dir)
     free = shutil.disk_usage(backup_dir).free
     if free < MIN_FREE_BYTES:
@@ -216,7 +224,7 @@ def main() -> int:
     parser.add_argument("key_dir", type=Path)
     parser.add_argument("--snapshot", type=Path, default=SNAPSHOT)
     parser.add_argument("--live-snapshot", action="store_true",
-                        help="Capture a sanitized current 0023/0028 VPS identity snapshot before backup")
+                        help="Capture a sanitized current VPS identity snapshot before backup")
     args = parser.parse_args()
     try:
         if not re.fullmatch(r"[0-9a-f]{40}", args.source_sha):
