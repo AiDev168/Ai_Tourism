@@ -151,6 +151,17 @@ def test_backup_stream_is_bound_to_exact_topology_and_read_only_snapshot():
     assert "assert len(password) == 64" in REMOTE
 
 
+def test_guard_renderer_allows_colon_string_literals_but_rejects_unknown_psql_variables():
+    source = b"\\getenv migration_hash RAHGARD_PILOT_MIGRATION_0031_SHA256\nSELECT ':'::text, :'migration_hash';"
+    rendered = render_guard_inputs(source, {"RAHGARD_PILOT_MIGRATION_0031_SHA256": "a" * 64})
+    assert b"':'::text" in rendered
+    assert b":'migration_hash'" not in rendered
+    with pytest.raises(ValueError, match="Unresolved migration guard input"):
+        render_guard_inputs(source + b" SELECT :'unknown_input';", {
+            "RAHGARD_PILOT_MIGRATION_0031_SHA256": "a" * 64,
+        })
+
+
 def test_host_backup_transfer_requires_matching_sha_hmac_and_recovery_material():
     name = "rahgard-20261130T000000Z-test.dump.enc"
     archive = b"Salted__" + b"x" * 64

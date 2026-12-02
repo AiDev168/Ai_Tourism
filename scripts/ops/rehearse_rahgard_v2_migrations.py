@@ -310,7 +310,10 @@ def render_guard_inputs(source: bytes, values: dict[str, str]) -> bytes:
             raise ValueError(f"Invalid guarded migration input {name}")
         placeholder = b":'" + psql_name + b"'"
         rendered = rendered.replace(placeholder, b"'" + value.encode("ascii") + b"'")
-    if b"\\getenv " in rendered or b":'" in rendered:
+    # SQL string literals may legitimately contain a colon (for example the
+    # day/order separator `':'`). Only reject unresolved identifier-shaped
+    # psql variable references such as :'migration_hash'.
+    if b"\\getenv " in rendered or re.search(rb":'[a-z0-9_]+\'", rendered):
         raise ValueError("Unresolved migration guard input remained")
     return rendered
 
