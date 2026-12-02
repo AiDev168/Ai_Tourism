@@ -8,7 +8,7 @@
 BEGIN;
 SELECT 1 / CASE WHEN current_database()='rahgard_pilot_vps_staging'
     AND current_setting('server_version_num')::integer BETWEEN 170000 AND 179999
-    AND inet_server_port() <> 55433
+    AND COALESCE(inet_server_port(), 0) <> 55433
     AND current_user='ai_tourism_owner'
     AND (SELECT count(*) FROM public.rahgard_private_pilot_marker)=1
     AND (SELECT min(marker_value) FROM public.rahgard_private_pilot_marker)=:'pilot_marker'

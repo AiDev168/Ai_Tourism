@@ -152,6 +152,14 @@ def test_0031_live_executor_aggregate_probes_are_bound_to_migration_ledger():
     assert "attname='source_snapshot' AND NOT attisdropped) FROM system.schema_migrations" in normalized
 
 
+def test_0031_guard_accepts_unix_socket_but_rejects_isolated_rehearsal_port():
+    migration = (ROOT / "engineering/pilot/sql/031_mixed_itinerary_provenance.sql").read_text(encoding="utf-8")
+    normalized = " ".join(migration.split())
+    # inet_server_port() is NULL for the production container's local Unix socket;
+    # COALESCE permits that verified connection while retaining the isolated-port guard.
+    assert "COALESCE(inet_server_port(), 0) <> 55433" in normalized
+
+
 def test_backup_stream_is_bound_to_exact_topology_and_read_only_snapshot():
     assert "rahgard-staging-db-1" in REMOTE
     assert "rahgard_staging_pgdata" in REMOTE
