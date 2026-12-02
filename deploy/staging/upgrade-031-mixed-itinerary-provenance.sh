@@ -152,7 +152,7 @@ elif actual!=base:
 PY
 
 ledger=$(docker exec "$db_id" psql -XqAt -F '|' -v ON_ERROR_STOP=1 -U "$db_owner" -d "$database" -c \
-  "SELECT count(*)||'|'||COALESCE(max(migration_id),'')||'|'||COALESCE((SELECT rtrim(sha256) FROM system.schema_migrations WHERE migration_id='0031_mixed_itinerary_provenance'),'')")
+  "SELECT count(*)||'|'||COALESCE(max(migration_id),'')||'|'||COALESCE((SELECT rtrim(sha256) FROM system.schema_migrations WHERE migration_id='0031_mixed_itinerary_provenance'),'') FROM system.schema_migrations")
 if [[ "$ledger" == "30|0031_mixed_itinerary_provenance|$hash_31" ]]; then
   echo "ALREADY_APPLIED source=$target_sha ledger_rows=30 migration_0031_sha256=$hash_31 no_ddl=true"; exit 0
 fi
@@ -165,6 +165,6 @@ counts_after=$(docker exec "$db_id" psql -XqAt -F '|' -v ON_ERROR_STOP=1 -U "$db
   "SELECT (SELECT count(*) FROM identity.users),(SELECT count(*) FROM identity.web_sessions),(SELECT count(*) FROM travel.trips),(SELECT count(*) FROM conversation.conversations),(SELECT count(*) FROM travel.itineraries),(SELECT count(*) FROM partner.organizations),(SELECT count(*) FROM partner.traveler_request_shares),(SELECT count(*) FROM partner.traveler_request_revisions),(SELECT count(*) FROM partner.traveler_request_inbox)")
 [[ "$counts_before" == "$counts_after" ]] || { echo 'Existing account/traveler/company/share counts changed.' >&2; exit 3; }
 after=$(docker exec "$db_id" psql -XqAt -F '|' -v ON_ERROR_STOP=1 -U "$db_owner" -d "$database" -c \
-  "SELECT count(*),max(migration_id),rtrim((SELECT sha256 FROM system.schema_migrations WHERE migration_id='0031_mixed_itinerary_provenance')),(SELECT count(*) FROM pg_attribute WHERE attrelid='travel.itineraries'::regclass AND attname='supplemental_stops' AND NOT attisdropped),(SELECT count(*) FROM pg_attribute WHERE attrelid='travel.itinerary_stops'::regclass AND attname='source_snapshot' AND NOT attisdropped)")
+  "SELECT count(*),max(migration_id),rtrim((SELECT sha256 FROM system.schema_migrations WHERE migration_id='0031_mixed_itinerary_provenance')),(SELECT count(*) FROM pg_attribute WHERE attrelid='travel.itineraries'::regclass AND attname='supplemental_stops' AND NOT attisdropped),(SELECT count(*) FROM pg_attribute WHERE attrelid='travel.itinerary_stops'::regclass AND attname='source_snapshot' AND NOT attisdropped) FROM system.schema_migrations")
 [[ "$after" == "30|0031_mixed_itinerary_provenance|$hash_31|1|1" ]] || { echo 'Post-migration ledger or schema verification failed.' >&2; exit 3; }
 echo "MIGRATION_0031_PASS source=$target_sha ledger_rows=30 data_counts_preserved=true volume=$expected_volume no_restart=true"

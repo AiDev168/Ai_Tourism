@@ -138,6 +138,20 @@ def test_current_0030_snapshot_rejects_any_row_checksum_or_runtime_drift():
         check_current_0030_snapshot(manifest, _source_sha())
 
 
+def test_0031_live_executor_aggregate_probes_are_bound_to_migration_ledger():
+    script = (ROOT / "deploy/staging/upgrade-031-mixed-itinerary-provenance.sh").read_text(encoding="utf-8")
+    normalized = " ".join(script.split())
+    assert (
+        "COALESCE((SELECT rtrim(sha256) FROM system.schema_migrations "
+        "WHERE migration_id='0031_mixed_itinerary_provenance'),'') FROM system.schema_migrations"
+    ) in normalized
+    assert (
+        "max(migration_id),rtrim((SELECT sha256 FROM system.schema_migrations "
+        "WHERE migration_id='0031_mixed_itinerary_provenance')),(SELECT count(*) FROM pg_attribute"
+    ) in normalized
+    assert "attname='source_snapshot' AND NOT attisdropped) FROM system.schema_migrations" in normalized
+
+
 def test_backup_stream_is_bound_to_exact_topology_and_read_only_snapshot():
     assert "rahgard-staging-db-1" in REMOTE
     assert "rahgard_staging_pgdata" in REMOTE
