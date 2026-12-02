@@ -1,0 +1,85 @@
+﻿{
+    "status":  "passed",
+    "acceptance":  "mixed_itinerary_company_revision_disposable_acceptance",
+    "browser":  "Chromium 157.0.8103.40",
+    "database":  {
+                     "persistentProductionDataUsed":  false,
+                     "isolation":  "disposable; loopback; migration 0031",
+                     "engine":  "PostgreSQL 17"
+                 },
+    "assistant":  {
+                      "providerInvocations":  0,
+                      "mode":  "simulated test gateway"
+                  },
+    "traveler":  {
+                     "initialStops":  4,
+                     "itineraryDays":  15,
+                     "stableSupplementalIdentity":  true,
+                     "statuses":  [
+                                      {
+                                          "method":  "POST",
+                                          "endpoint":  "trip_recommendations",
+                                          "status":  201
+                                      },
+                                      {
+                                          "method":  "POST",
+                                          "endpoint":  "itinerary",
+                                          "status":  201
+                                      },
+                                      {
+                                          "method":  "PUT",
+                                          "endpoint":  "itinerary",
+                                          "status":  200
+                                      },
+                                      {
+                                          "method":  "GET",
+                                          "endpoint":  "itinerary",
+                                          "status":  200
+                                      },
+                                      {
+                                          "method":  "PUT",
+                                          "endpoint":  "itinerary",
+                                          "status":  200
+                                      },
+                                      {
+                                          "method":  "GET",
+                                          "endpoint":  "itinerary",
+                                          "status":  200
+                                      }
+                                  ],
+                     "combinedOrderingAndUniquePositions":  true,
+                     "unplannedDays":  12,
+                     "profileAndConversationPersisted":  true,
+                     "finalCanonicalStops":  3,
+                     "travelerEnteredStops":  1,
+                     "logoutLoginAndReopen":  true
+                 },
+    "company":  {
+                    "latestEvent":  "request_revised",
+                    "revisionsAfterEdit":  2,
+                    "firstRevision":  {
+                                          "count":  1,
+                                          "canonicalStops":  3,
+                                          "travelerStops":  1
+                                      },
+                    "priorSnapshotImmutable":  true,
+                    "registrationStatus":  201,
+                    "explicitConsent":  true,
+                    "renderedCombinedPlanOnce":  true,
+                    "approvedAndEligible":  true
+                },
+    "tenantIsolation":  true,
+    "browserAudit":  {
+                         "externalRequestsBlocked":  0,
+                         "successfulExternalResponses":  0,
+                         "pageErrors":  0
+                     },
+    "screenshots":  [
+                        "g2a-mixed-itinerary-mobile-390.png",
+                        "g2a-mixed-itinerary-desktop-1440.png"
+                    ],
+    "limitations":  [
+                        "Chat was simulated; this acceptance does not prove real LLM inference.",
+                        "No live database or VPS was used."
+                    ]
+}

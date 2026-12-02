@@ -1467,12 +1467,29 @@ export function TravelerJourney({ locale, session, online, requirements, autoSta
     setItineraryDirty(true);
   };
 
-  const moveStop = (day: number, recommendationId: string, delta: number) => {
+  const manualStopKey = (stop: typeof editableSupplementalStops[number]) =>
+    stop.supplemental_stop_id ?? `${stop.day_number}:${stop.stop_order}:${stop.name}`;
+
+  const normalizeCombinedDay = (day: number, catalogue: ItineraryStop[], supplemental: typeof editableSupplementalStops) => {
+    const combined = [
+      ...catalogue.filter(stop => stop.day_number === day).map(stop => ({ kind: 'catalogue' as const, key: stop.recommendation_id, order: stop.stop_order })),
+      ...supplemental.filter(stop => stop.day_number === day).map(stop => ({ kind: 'manual' as const, key: manualStopKey(stop), order: stop.stop_order })),
+    ].sort((a, b) => a.order - b.order);
+    const order = new Map(combined.map((stop, position) => [`${stop.kind}:${stop.key}`, position + 1]));
+    return {
+      catalogue: catalogue.map(stop => stop.day_number === day
+        ? { ...stop, stop_order: order.get(`catalogue:${stop.recommendation_id}`) ?? stop.stop_order } : stop),
+      supplemental: supplemental.map(stop => stop.day_number === day
+        ? { ...stop, stop_order: order.get(`manual:${manualStopKey(stop)}`) ?? stop.stop_order } : stop),
+    };
+  };
+
+  const moveOrderedStop = (day: number, kind: 'catalogue' | 'manual', key: string, delta: number) => {
     const combined = [
       ...editableStops.filter(stop => stop.day_number === day).map(stop => ({ kind: 'catalogue' as const, key: stop.recommendation_id, order: stop.stop_order })),
-      ...editableSupplementalStops.filter(stop => stop.day_number === day).map(stop => ({ kind: 'manual' as const, key: stop.supplemental_stop_id ?? `${stop.day_number}:${stop.stop_order}:${stop.name}`, order: stop.stop_order })),
+      ...editableSupplementalStops.filter(stop => stop.day_number === day).map(stop => ({ kind: 'manual' as const, key: manualStopKey(stop), order: stop.stop_order })),
     ].sort((a, b) => a.order - b.order);
-    const index = combined.findIndex(stop => stop.kind === 'catalogue' && stop.key === recommendationId);
+    const index = combined.findIndex(stop => stop.kind === kind && stop.key === key);
     const target = index + delta;
     if (index < 0 || target < 0 || target >= combined.length) return;
     [combined[index], combined[target]] = [combined[target], combined[index]];
@@ -1480,7 +1497,7 @@ export function TravelerJourney({ locale, session, online, requirements, autoSta
     setEditableStops(stops => stops.map(stop => stop.day_number === day
       ? { ...stop, stop_order: order.get(`catalogue:${stop.recommendation_id}`) ?? stop.stop_order } : stop));
     setEditableSupplementalStops(stops => stops.map(stop => stop.day_number === day
-      ? { ...stop, stop_order: order.get(`manual:${stop.supplemental_stop_id ?? `${stop.day_number}:${stop.stop_order}:${stop.name}`}`) ?? stop.stop_order } : stop));
+      ? { ...stop, stop_order: order.get(`manual:${manualStopKey(stop)}`) ?? stop.stop_order } : stop));
     setItineraryDirty(true);
   };
 
@@ -2078,60 +2095,85 @@ export function TravelerJourney({ locale, session, online, requirements, autoSta
           {dayNumbers.map(day => {
             const dayStops = editableStops.filter(stop => stop.day_number === day).sort((a, b) => a.stop_order - b.stop_order);
             const manualStops = editableSupplementalStops.filter(stop => stop.day_number === day).sort((a, b) => a.stop_order - b.stop_order);
+            const orderedDayStops = [
+              ...dayStops.map(stop => ({ kind: 'catalogue' as const, stop })),
+              ...manualStops.map(stop => ({ kind: 'manual' as const, stop })),
+            ].sort((a, b) => a.stop.stop_order - b.stop.stop_order);
             return <section className="itinerary-day" key={day} aria-labelledby={`itinerary-day-${day}`}>
               <h4 id={`itinerary-day-${day}`}>{copy.day} {formatNumber(locale, day)}</h4>
-              {(dayStops.length + manualStops.length === 0 || (!itineraryDirty && itinerary.unplanned_days.includes(day))) && <p className="unplanned-day" role="status">{copy.unplannedDay}</p>}
+              {(orderedDayStops.length === 0 || (!itineraryDirty && itinerary.unplanned_days.includes(day))) && <p className="unplanned-day" role="status">{copy.unplannedDay}</p>}
               <div className="saved-itinerary-stops">
-                {dayStops.map((stop, index) => <article className="saved-stop" key={stop.recommendation_id}>
-                  <h5 dir="auto">{stop.localized_names?.[locale] ?? stop.canonical_name ?? stop.name ?? ''}</h5>
-                  <p className="destination-provenance" role="note">{copy.provenanceCatalogueStop}</p>
-                  {stop.current_publication_status === 'withdrawn' && <p className="itinerary-warning" role="status">{copy.provenanceWithdrawn}</p>}
-                  <LocationReference locale={locale} coordinate={catalogueDestinations.find(destination => destination.destinationId === stop.destination_id)?.coordinate} />
-                  <label htmlFor={`stop-day-${stop.recommendation_id}`}>{copy.dayCount}</label>
-                  <select id={`stop-day-${stop.recommendation_id}`} value={stop.day_number} onChange={event => {
-                    const newDay = Number(event.target.value);
-                    const targetOrder = [...editableStops, ...editableSupplementalStops]
-                      .filter(item => item.day_number === newDay && !("recommendation_id" in item && item.recommendation_id === stop.recommendation_id)).length + 1;
-                    setEditableStops(stops => stops.map(item => item.recommendation_id === stop.recommendation_id
-                      ? { ...item, day_number: newDay, stop_order: targetOrder } : item));
-                    setItineraryDirty(true);
-                  }}>{dayNumbers.map(optionDay => <option value={optionDay} key={optionDay} disabled={optionDay !== stop.day_number && [...editableStops, ...editableSupplementalStops].filter(other => other.day_number === optionDay).length >= 50}>{copy.day} {formatNumber(locale, optionDay)}</option>)}</select>
-                  <label htmlFor={`stop-note-${stop.recommendation_id}`}>{copy.noteLabel}</label>
-                  <textarea id={`stop-note-${stop.recommendation_id}`} dir="auto" value={stop.notes_by_locale[locale] ?? ''} onChange={event => {
-                    setEditableStops(stops => stops.map(item => item.recommendation_id === stop.recommendation_id
-                      ? { ...item, notes_by_locale: { ...item.notes_by_locale, [locale]: event.target.value } } : item));
-                    setItineraryDirty(true);
-                  }} />
-                  <div className="stop-actions">
-                    <button type="button" aria-label={`${copy.moveEarlier} ${copy.day} ${formatNumber(locale, day)}`} onClick={() => moveStop(day, stop.recommendation_id, -1)} disabled={index === 0}>↑</button>
-                    <button type="button" aria-label={`${copy.moveLater} ${copy.day} ${formatNumber(locale, day)}`} onClick={() => moveStop(day, stop.recommendation_id, 1)} disabled={index === dayStops.length - 1}>↓</button>
-                    <button type="button" onClick={() => {
-                      setEditableStops(stops => normalizeDayOrders(stops.filter(item => item.recommendation_id !== stop.recommendation_id), [day]));
+                {orderedDayStops.map((entry, index) => {
+                  if (entry.kind === 'catalogue') {
+                    const stop = entry.stop;
+                    return <article className="saved-stop" key={`catalogue:${stop.recommendation_id}`}>
+                      <h5 dir="auto">{stop.localized_names?.[locale] ?? stop.canonical_name ?? stop.name ?? ''}</h5>
+                      <p className="destination-provenance" role="note">{copy.provenanceCatalogueStop}</p>
+                      {stop.current_publication_status === 'withdrawn' && <p className="itinerary-warning" role="status">{copy.provenanceWithdrawn}</p>}
+                      <LocationReference locale={locale} coordinate={catalogueDestinations.find(destination => destination.destinationId === stop.destination_id)?.coordinate} />
+                      <label htmlFor={`stop-day-${stop.recommendation_id}`}>{copy.dayCount}</label>
+                      <select id={`stop-day-${stop.recommendation_id}`} value={stop.day_number} onChange={event => {
+                        const newDay = Number(event.target.value);
+                        const targetOrder = [...editableStops, ...editableSupplementalStops]
+                          .filter(item => item.day_number === newDay && !("recommendation_id" in item && item.recommendation_id === stop.recommendation_id)).length + 1;
+                        setEditableStops(stops => stops.map(item => item.recommendation_id === stop.recommendation_id
+                          ? { ...item, day_number: newDay, stop_order: targetOrder } : item));
+                        setItineraryDirty(true);
+                      }}>{dayNumbers.map(optionDay => <option value={optionDay} key={optionDay} disabled={optionDay !== stop.day_number && [...editableStops, ...editableSupplementalStops].filter(other => other.day_number === optionDay).length >= 50}>{copy.day} {formatNumber(locale, optionDay)}</option>)}</select>
+                      <label htmlFor={`stop-note-${stop.recommendation_id}`}>{copy.noteLabel}</label>
+                      <textarea id={`stop-note-${stop.recommendation_id}`} dir="auto" value={stop.notes_by_locale[locale] ?? ''} onChange={event => {
+                        setEditableStops(stops => stops.map(item => item.recommendation_id === stop.recommendation_id
+                          ? { ...item, notes_by_locale: { ...item.notes_by_locale, [locale]: event.target.value } } : item));
+                        setItineraryDirty(true);
+                      }} />
+                      <div className="stop-actions">
+                        <button type="button" aria-label={`${copy.moveEarlier} ${copy.day} ${formatNumber(locale, day)}`} onClick={() => moveOrderedStop(day, 'catalogue', stop.recommendation_id, -1)} disabled={index === 0}>&#8593;</button>
+                        <button type="button" aria-label={`${copy.moveLater} ${copy.day} ${formatNumber(locale, day)}`} onClick={() => moveOrderedStop(day, 'catalogue', stop.recommendation_id, 1)} disabled={index === orderedDayStops.length - 1}>&#8595;</button>
+                        <button type="button" onClick={() => {
+                          const nextCatalogue = editableStops.filter(item => item.recommendation_id !== stop.recommendation_id);
+                          const normalized = normalizeCombinedDay(day, nextCatalogue, editableSupplementalStops);
+                          setEditableStops(normalized.catalogue);
+                          setEditableSupplementalStops(normalized.supplemental);
+                          setItineraryDirty(true);
+                        }} className="danger">{copy.removeStop}</button>
+                      </div>
+                    </article>;
+                  }
+                  const stop = entry.stop;
+                  const stableKey = manualStopKey(stop);
+                  const fieldKey = stop.supplemental_stop_id ?? stableKey.replace(/[^a-zA-Z0-9_-]/g, '-');
+                  return <article className="saved-stop supplemental-stop" key={`manual:${stableKey}`}>
+                    <label htmlFor={`manual-stop-name-${fieldKey}`}>{copy.manualStopName}</label>
+                    <input id={`manual-stop-name-${fieldKey}`} dir="auto" maxLength={200} value={stop.name}
+                      onChange={event => { setEditableSupplementalStops(stops => stops.map(item => item === stop ? { ...item, name: event.target.value } : item)); setItineraryDirty(true); }} />
+                    <p className="destination-provenance" role="note">{copy.provenanceTravelerStop}</p>
+                    <label htmlFor={`manual-stop-day-${fieldKey}`}>{copy.dayCount}</label>
+                    <select id={`manual-stop-day-${fieldKey}`} value={stop.day_number} onChange={event => {
+                      const targetDay = Number(event.target.value);
+                      const targetOrder = [...editableStops, ...editableSupplementalStops].filter(item => item.day_number === targetDay).length + 1;
+                      setEditableSupplementalStops(items => items.map(item => item === stop ? { ...item, day_number: targetDay, stop_order: targetOrder } : item));
                       setItineraryDirty(true);
-                    }} className="danger">{copy.removeStop}</button>
-                  </div>
-                </article>)}
-                {manualStops.map(stop => <article className="saved-stop supplemental-stop" key={stop.supplemental_stop_id ?? `${stop.day_number}-${stop.stop_order}-${stop.name}`}>
-                  <label htmlFor={`manual-stop-name-${stop.supplemental_stop_id ?? stop.stop_order}`}>{copy.manualStopName}</label>
-                  <input id={`manual-stop-name-${stop.supplemental_stop_id ?? stop.stop_order}`} dir="auto" maxLength={200} value={stop.name}
-                    onChange={event => { setEditableSupplementalStops(stops => stops.map(item => item === stop ? { ...item, name: event.target.value } : item)); setItineraryDirty(true); }} />
-                  <p className="destination-provenance" role="note">{copy.provenanceTravelerStop}</p>
-                  <label htmlFor={`manual-stop-day-${stop.supplemental_stop_id ?? stop.stop_order}`}>{copy.dayCount}</label>
-                  <select id={`manual-stop-day-${stop.supplemental_stop_id ?? stop.stop_order}`} value={stop.day_number} onChange={event => {
-                    const targetDay = Number(event.target.value);
-                    const targetOrder = [...editableStops, ...editableSupplementalStops].filter(item => item.day_number === targetDay).length + 1;
-                    setEditableSupplementalStops(items => items.map(item => item === stop ? { ...item, day_number: targetDay, stop_order: targetOrder } : item));
-                    setItineraryDirty(true);
-                  }}>{dayNumbers.map(optionDay => <option key={optionDay} value={optionDay}>{copy.day} {formatNumber(locale, optionDay)}</option>)}</select>
-                  <label htmlFor={`manual-stop-order-${stop.supplemental_stop_id ?? stop.stop_order}`}>{copy.moveLater}</label>
-                  <input id={`manual-stop-order-${stop.supplemental_stop_id ?? stop.stop_order}`} type="number" min={1} max={50} value={stop.stop_order}
-                    onChange={event => { const order = Number(event.target.value); setEditableSupplementalStops(items => items.map(item => item === stop ? { ...item, stop_order: order } : item)); setItineraryDirty(true); }} />
-                  <label htmlFor={`manual-stop-note-${stop.supplemental_stop_id ?? stop.stop_order}`}>{copy.noteLabel}</label>
-                  <textarea id={`manual-stop-note-${stop.supplemental_stop_id ?? stop.stop_order}`} dir="auto" value={stop.notes_by_locale[locale] ?? ''}
-                    onChange={event => { setEditableSupplementalStops(items => items.map(item => item === stop ? { ...item, notes_by_locale: { ...item.notes_by_locale, [locale]: event.target.value } } : item)); setItineraryDirty(true); }} />
-                  <button type="button" className="danger" onClick={() => { setEditableSupplementalStops(items => items.filter(item => item !== stop)); setItineraryDirty(true); }}>{copy.removeStop}</button>
-                </article>)}
-        </div>
+                    }}>{dayNumbers.map(optionDay => <option key={optionDay} value={optionDay}>{copy.day} {formatNumber(locale, optionDay)}</option>)}</select>
+                    <label htmlFor={`manual-stop-order-${fieldKey}`}>{copy.moveLater}</label>
+                    <input id={`manual-stop-order-${fieldKey}`} type="number" min={1} max={50} value={stop.stop_order}
+                      onChange={event => { const order = Number(event.target.value); setEditableSupplementalStops(items => items.map(item => item === stop ? { ...item, stop_order: order } : item)); setItineraryDirty(true); }} />
+                    <label htmlFor={`manual-stop-note-${fieldKey}`}>{copy.noteLabel}</label>
+                    <textarea id={`manual-stop-note-${fieldKey}`} dir="auto" value={stop.notes_by_locale[locale] ?? ''}
+                      onChange={event => { setEditableSupplementalStops(items => items.map(item => item === stop ? { ...item, notes_by_locale: { ...item.notes_by_locale, [locale]: event.target.value } } : item)); setItineraryDirty(true); }} />
+                    <div className="stop-actions">
+                      <button type="button" aria-label={`${copy.moveEarlier} ${copy.day} ${formatNumber(locale, day)}`} onClick={() => moveOrderedStop(day, 'manual', stableKey, -1)} disabled={index === 0}>&#8593;</button>
+                      <button type="button" aria-label={`${copy.moveLater} ${copy.day} ${formatNumber(locale, day)}`} onClick={() => moveOrderedStop(day, 'manual', stableKey, 1)} disabled={index === orderedDayStops.length - 1}>&#8595;</button>
+                      <button type="button" className="danger" onClick={() => {
+                        const nextSupplemental = editableSupplementalStops.filter(item => item !== stop);
+                        const normalized = normalizeCombinedDay(day, editableStops, nextSupplemental);
+                        setEditableStops(normalized.catalogue);
+                        setEditableSupplementalStops(normalized.supplemental);
+                        setItineraryDirty(true);
+                      }}>{copy.removeStop}</button>
+                    </div>
+                  </article>;
+                })}
+              </div>
               <div className="add-itinerary-stop">
                 <label htmlFor={`manual-place-${day}`}>{copy.manualStopName}</label>
                 <input id={`manual-place-${day}`} dir="auto" maxLength={200} value={newManualStop} onChange={event => setNewManualStop(event.target.value)} />

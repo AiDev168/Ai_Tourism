@@ -69,6 +69,9 @@ def _identity():
                 "0026_platform_reviewer_mfa",
                 "0027_server_ai_provider_admin",
                 "0028_server_ai_provider_actor_context",
+                "0029_server_operator_owner_bootstrap",
+                "0030_server_operator_provider_admin_grant",
+                "0031_mixed_itinerary_provenance",
             }):
         pytest.fail("disposable_database_identity_or_migration_guard_rejected")
     return base, app_password, owner_password

@@ -179,13 +179,14 @@ async function startApi() {
     RAHGARD_REAL_GEO_E2E: realGeoMode ? '1' : '0',
     RAHGARD_RUN_GEO_QA: realGeoMode ? '1' : '0',
     RAHGARD_NATIONAL_CATALOGUE_E2E: nationalCatalogueMode ? '1' : '0',
+    RAHGARD_MIXED_ITINERARY_E2E: process.env.RAHGARD_MIXED_ITINERARY_E2E === '1' ? '1' : '0',
     AUTH_TEST_DATABASE_HOST: process.env.AUTH_TEST_DATABASE_HOST,
     AUTH_TEST_DATABASE_PORT: process.env.AUTH_TEST_DATABASE_PORT,
     AUTH_TEST_DATABASE_NAME: process.env.AUTH_TEST_DATABASE_NAME,
     AUTH_TEST_DATABASE_USER: process.env.AUTH_TEST_DATABASE_USER,
     AUTH_TEST_DATABASE_PASSWORD: process.env.AUTH_TEST_DATABASE_PASSWORD,
     AUTH_TEST_DATABASE_MARKER: process.env.AUTH_TEST_DATABASE_MARKER,
-    ...(nationalCatalogueMode || realChat ? {
+    ...(nationalCatalogueMode || realChat || process.env.RAHGARD_MIXED_ITINERARY_E2E === '1' ? {
       AUTH_TEST_DATABASE_OWNER_PASSWORD: process.env.AUTH_TEST_DATABASE_OWNER_PASSWORD,
     } : {}),
     E2E_API_PORT: String(apiPort),
@@ -216,6 +217,8 @@ async function startApi() {
   // bounded buffer internally; never print a Python traceback or credentials.
   let safeErrorType = '';
   let safeErrorPhase = '';
+  let safeErrorSqlstate = '';
+  let safeErrorReason = '';
   let safeAssistantFailure = '';
   let safeChatUpstreamStatus = '';
   let safeCatalogueFailure = '';
@@ -232,6 +235,10 @@ async function startApi() {
       safeErrorType = match[1].toLowerCase();
       const phaseMatch = safeChunk.match(/phase=([a-z_]+)/);
       if (phaseMatch) safeErrorPhase = phaseMatch[1];
+      const sqlstateMatch = safeChunk.match(/sqlstate=([0-9A-Z]{5})/);
+      if (sqlstateMatch) safeErrorSqlstate = sqlstateMatch[1];
+      const reasonMatch = safeChunk.match(/reason=(fixture_[a-z0-9_]+)/);
+      if (reasonMatch) safeErrorReason = reasonMatch[1];
     }
   });
   child.on('error', () => { safeErrorType = 'process_spawn_error'; });
@@ -246,7 +253,9 @@ async function startApi() {
   if (!ready?.ok || ready.event !== 'ready') {
     child.kill();
     throw new Error('guarded_api_start_failed_' + (safeErrorType || ready?.event || 'unknown')
-      + (safeErrorPhase ? `_phase_${safeErrorPhase}` : ''));
+      + (safeErrorPhase ? `_phase_${safeErrorPhase}` : '')
+      + (safeErrorSqlstate ? `_sqlstate_${safeErrorSqlstate}` : '')
+      + (safeErrorReason ? `_${safeErrorReason}` : ''));
   }
   return { child, pipe, controlPort, controlToken, ownerRagEnabled: ownerRag.enabled,
     safeAssistantFailure: () => safeAssistantFailure,
@@ -364,7 +373,7 @@ const localeCopy = {
   'fa-IR': {
     workspace: 'برنامه‌های سفر من',
     confirm: 'ذخیرهٔ تغییرات برداشت سفر',
-    find: 'بررسی پیشنهادهای تأییدشده',
+    find: 'ساخت برنامه با مقصدهای منتشرشده',
     createPlan: 'ساخت پیش‌نویس برنامه',
     deleteTrip: 'حذف سفر',
     deleteConversation: 'حذف گفت‌وگو و همهٔ سفرهای آن',
@@ -375,7 +384,7 @@ const localeCopy = {
   'en-US': {
     workspace: 'My travel plans',
     confirm: 'Save trip details',
-    find: 'Check verified suggestions',
+    find: 'Generate itinerary from published destinations',
     createPlan: 'Create plan draft',
     deleteTrip: 'Delete trip',
     deleteConversation: 'Delete conversation and all its trips',
@@ -386,7 +395,7 @@ const localeCopy = {
   ar: {
     workspace: 'خطط رحلاتي',
     confirm: 'احفظ تفاصيل الرحلة',
-    find: 'تحقق من الاقتراحات الموثقة',
+    find: 'إنشاء خطة من الوجهات المنشورة',
     createPlan: 'أنشئ مسودة خطة',
     deleteTrip: 'احذف الرحلة',
     deleteConversation: 'احذف المحادثة وكل رحلاتها',
@@ -1882,7 +1891,7 @@ async function runNationalCatalogueAcceptance(browser, api, audit, artifactRoot)
   }
 }
 
-async function runPersistedFifteenDayFixture(page, api, csrf, locale, screenshotRoot, originalRequestText) {
+async function runPersistedFifteenDayFixture(page, companyPage, api, csrf, locale, screenshotRoot, originalRequestText, travelerPhone, travelerUserId, companyPhone, companyUserId, onTravelerReauthenticated) {
   const apiTrace = [];
   const enabled = await checkedControl(api.controlPort, api.controlToken, {
     action: 'enable_itinerary_fixture',
@@ -1923,8 +1932,20 @@ async function runPersistedFifteenDayFixture(page, api, csrf, locale, screenshot
       && response.request().method() === 'GET');
     await page.locator('.trip-history-heading button').click();
     await initialHistoryPending;
-    await page.getByRole('button', { name: requestText, exact: true }).click();
-    await page.waitForFunction(expected => document.querySelector('#trip-prompt')?.value === expected, requestText);
+    const fixtureHistoryTrip = page.locator(`.history-trip[data-trip-id="${trip.trip_id}"] > button`).first();
+    await fixtureHistoryTrip.waitFor({ state: 'visible' });
+    await fixtureHistoryTrip.click();
+    try {
+      await page.waitForFunction(expected => [...document.querySelectorAll('.saved-message-user p')]
+        .some(message => message.textContent?.trim() === expected), requestText, { timeout: 8_000 });
+    } catch {
+      const historyState = await page.evaluate(() => ({
+        transcript: [...document.querySelectorAll('.saved-message-user p')].map(message => message.textContent?.trim()).slice(-4),
+        historyButtons: [...document.querySelectorAll('.history-trip > button')].map(button => button.textContent?.trim()).slice(0, 8),
+        activeProfile: document.querySelector('#profile-duration')?.value ?? null,
+      }));
+      throw new Error(`itinerary_fixture_not_restored_after_history_click_${JSON.stringify(historyState)}`);
+    }
     await page.locator('#profile-duration').waitFor({ state: 'visible' });
 
     const uiConfirmPath = `/api/v1/trips/${trip.trip_id}`;
@@ -1982,6 +2003,9 @@ async function runPersistedFifteenDayFixture(page, api, csrf, locale, screenshot
       action: 'owner_rag_call_counts',
     });
     const recommendationsPath = `/api/v1/trips/${trip.trip_id}/recommendations`;
+    const itineraryCreatePath = `/api/v1/trips/${trip.trip_id}/itineraries`;
+    const itineraryCreatePending = page.waitForResponse(response => new URL(response.url()).pathname === itineraryCreatePath
+      && response.request().method() === 'POST');
     const recommendationPending = page.waitForResponse(response => new URL(response.url()).pathname.endsWith('/recommendations')
       && response.request().method() === 'POST');
     await page.getByRole('button', { name: localeCopy[locale].find, exact: true }).click();
@@ -2036,10 +2060,6 @@ async function runPersistedFifteenDayFixture(page, api, csrf, locale, screenshot
     if (await page.locator('#journey-day-count').inputValue() !== '15') {
       throw new Error('traveler_ui_did_not_default_confirmed_fifteen_days');
     }
-    const itineraryCreatePath = `/api/v1/trips/${trip.trip_id}/itineraries`;
-    const itineraryCreatePending = page.waitForResponse(response => new URL(response.url()).pathname === itineraryCreatePath
-      && response.request().method() === 'POST');
-    await page.getByRole('button', { name: localeCopy[locale].createPlan, exact: true }).click();
     const itineraryCreateResponse = await itineraryCreatePending;
     if (!itineraryCreateResponse.headers()['cache-control']?.includes('no-store')) {
       throw new Error('browser_api_response_cacheable_post_itinerary');
@@ -2073,7 +2093,7 @@ async function runPersistedFifteenDayFixture(page, api, csrf, locale, screenshot
       && response.request().method() === 'GET');
     await page.locator('.trip-history-heading button').click();
     await historyPending;
-    const requestButton = page.getByRole('button', { name: requestText, exact: true });
+    const requestButton = page.locator(`.history-trip[data-trip-id="${trip.trip_id}"] > button`).first();
     await requestButton.waitFor({ state: 'visible' });
     await requestButton.click();
     await page.locator('#itinerary-day-15').waitFor({ state: 'visible' });
@@ -2082,6 +2102,61 @@ async function runPersistedFifteenDayFixture(page, api, csrf, locale, screenshot
       || await page.locator('.unplanned-day').count() !== 13) {
       throw new Error('real_persisted_fifteen_day_itinerary_not_restored_in_ui');
     }
+    const manualPlace = 'Traveler-entered acceptance place';
+    const firstDay = page.locator('.saved-itinerary-days .itinerary-day').first();
+    await firstDay.locator('.add-itinerary-stop input').fill(manualPlace);
+    await firstDay.locator('.add-itinerary-stop button').click();
+    const manualRow = page.locator('.supplemental-stop').first();
+    await manualRow.waitFor({ state: 'visible' });
+    if (!(await manualRow.textContent())?.includes('Traveler-entered location')) {
+      throw new Error('mixed_itinerary_manual_source_label_missing');
+    }
+    await manualRow.locator('select').first().selectOption(String(cityDay));
+    const manualMoveEarlier = manualRow.locator('.stop-actions button').first();
+    if (await manualMoveEarlier.isDisabled()) throw new Error('mixed_itinerary_manual_stop_not_reorderable');
+    await manualMoveEarlier.click();
+    await sanitizeAndCapture(page, resolve(screenshotRoot, `mixed-itinerary-${locale}-390.png`), locale, 390, 844);
+    const mixedSave = page.waitForResponse(response => new URL(response.url()).pathname === `/api/v1/itineraries/${itineraryId}`
+      && response.request().method() === 'PUT');
+    await page.locator('.itinerary-save-action').click();
+    const mixedSaveResponse = await mixedSave;
+    const mixedSaved = await mixedSaveResponse.json();
+    const savedManual = mixedSaved.supplemental_stops?.[0];
+    const uniquePositions = new Set((mixedSaved.combined_stops ?? []).map(stop => `${stop.day_number}:${stop.stop_order}`));
+    const reorderedCityStops = (mixedSaved.combined_stops ?? []).filter(stop => stop.day_number === cityDay)
+      .sort((left, right) => left.stop_order - right.stop_order);
+    const travelerStopIndex = reorderedCityStops.findIndex(stop => stop.source_kind === 'traveler_entered');
+    if (mixedSaveResponse.status() !== 200 || mixedSaved.revision !== 2
+      || mixedSaved.stops?.length !== 4 || mixedSaved.supplemental_stops?.length !== 1
+      || savedManual?.name !== manualPlace || !savedManual?.supplemental_stop_id
+      || savedManual.source_kind !== 'traveler_entered' || savedManual.verification_status !== 'unverified'
+      || uniquePositions.size !== mixedSaved.combined_stops?.length
+      || travelerStopIndex < 1 || travelerStopIndex >= reorderedCityStops.length - 1
+      || mixedSaved.combined_stops?.filter(stop => stop.source_kind === 'catalogue_published').length !== 4
+      || mixedSaved.combined_stops?.filter(stop => stop.source_kind === 'traveler_entered').length !== 1) {
+      throw new Error(`mixed_itinerary_manual_stop_persistence_contract_failed_status=${mixedSaveResponse.status()}_code=${mixedSaved.error?.code ?? 'none'}_revision=${mixedSaved.revision ?? 'none'}_catalogue=${mixedSaved.stops?.length ?? -1}_supplemental=${mixedSaved.supplemental_stops?.length ?? -1}_unique_positions=${uniquePositions.size}_combined=${mixedSaved.combined_stops?.length ?? -1}_manual_index=${travelerStopIndex}`);
+    }
+    apiTrace.push({ method: 'PUT', path: `/api/v1/itineraries/${itineraryId}`, status: mixedSaveResponse.status(), purpose: 'mixed_itinerary_add_manual_stop' });
+    await page.locator('.auth-signed-in button').first().click();
+    await page.locator('.auth-entry > button').first().waitFor({ state: 'visible' });
+    const reauthenticated = await signIn(page, api.controlPort, api.controlToken, travelerPhone);
+    onTravelerReauthenticated(reauthenticated.csrfToken);
+    if (reauthenticated.userId !== travelerUserId) {
+      throw new Error('mixed_itinerary_reauthentication_changed_identity');
+    }
+    const mixedHistoryPending = page.waitForResponse(response => new URL(response.url()).pathname === '/api/v1/conversations'
+      && response.request().method() === 'GET');
+    await page.locator('.trip-history-heading button').click();
+    await mixedHistoryPending;
+    await page.locator(`.history-trip[data-trip-id="${trip.trip_id}"] > button`).first().click();
+    await page.locator('#itinerary-day-15').waitFor({ state: 'visible' });
+    const reopenedMixed = await requestBrowserJson(page, `/api/v1/itineraries/${itineraryId}`, 'GET', undefined, undefined, apiTrace);
+    if (reopenedMixed.revision !== 2 || reopenedMixed.supplemental_stops?.[0]?.supplemental_stop_id !== savedManual.supplemental_stop_id
+      || reopenedMixed.combined_stops?.length !== 5 || reopenedMixed.information_status !== 'mixed_unverified') {
+      throw new Error('mixed_itinerary_save_logout_login_reopen_failed');
+    }
+    await page.locator('.supplemental-stop input').first().fill('Traveler-entered acceptance place revised');
+    await page.locator('.supplemental-stop textarea').first().fill('Reopened edit persisted in the isolated database.');
     const lastDay = await page.locator('#itinerary-day-15').textContent();
     const localizedDay = await page.evaluate(({ localeValue }) => new Intl.NumberFormat(localeValue, {
       numberingSystem: localeValue === 'ar' ? 'arab' : localeValue === 'fa-IR' ? 'arabext' : 'latn',
@@ -2089,7 +2164,7 @@ async function runPersistedFifteenDayFixture(page, api, csrf, locale, screenshot
     if (!lastDay?.includes(localizedDay)) throw new Error(`fifteen_day_label_not_localized_${locale}`);
 
     await page.locator(`#stop-day-${created.stops[0].recommendation_id}`).selectOption('5');
-    await page.locator('.saved-stop').nth(1).locator('.stop-actions button').last().click();
+    await page.locator('.saved-stop:not(.supplemental-stop)').nth(1).locator('.stop-actions button').last().click();
     await sanitizeAndCapture(page, resolve(screenshotRoot, `partial-${locale}-390.png`), locale, 390, 844);
     await sanitizeAndCapture(page, resolve(screenshotRoot, `partial-${locale}-1440.png`), locale, 1440, 1000);
     const savePending = page.waitForResponse(response => new URL(response.url()).pathname === `/api/v1/itineraries/${itineraryId}`
@@ -2097,8 +2172,10 @@ async function runPersistedFifteenDayFixture(page, api, csrf, locale, screenshot
     await page.locator('.saved-itinerary > button').last().click();
     const savedResponse = await savePending;
     const saved = await savedResponse.json();
-    if (savedResponse.status() !== 200 || saved.revision !== 2 || saved.day_count !== 15 || saved.stops?.length !== 3) {
-      throw new Error('real_browser_itinerary_edit_not_persisted');
+    if (savedResponse.status() !== 200 || saved.revision !== 3 || saved.day_count !== 15
+      || saved.stops?.length !== 3 || saved.supplemental_stops?.length !== 1
+      || saved.supplemental_stops?.[0]?.supplemental_stop_id !== savedManual.supplemental_stop_id) {
+      throw new Error(`real_browser_itinerary_edit_not_persisted_status=${savedResponse.status()}_code=${saved.error?.code ?? 'none'}_revision=${saved.revision ?? 'none'}_catalogue=${saved.stops?.length ?? -1}_supplemental=${saved.supplemental_stops?.length ?? -1}`);
     }
     apiTrace.push({
       method: 'PUT',
@@ -2114,30 +2191,29 @@ async function runPersistedFifteenDayFixture(page, api, csrf, locale, screenshot
       page, `/api/v1/itineraries/${itineraryId}`, 'GET', undefined, undefined, apiTrace,
     );
     assertNoInventedSchedule(reopened, { coordinateAware: true });
-    if (reopened.revision !== 2 || reopened.day_count !== 15 || reopened.stops?.length !== 3
+    if (reopened.revision !== 3 || reopened.day_count !== 15 || reopened.stops?.length !== 3
+      || reopened.supplemental_stops?.length !== 1
+      || reopened.supplemental_stops?.[0]?.name !== 'Traveler-entered acceptance place revised'
       || reopened.unplanned_days?.length !== 12) {
       throw new Error('real_browser_itinerary_edit_reopen_mismatch');
     }
+    const companySharing = await verifyMixedItineraryCompanyRevision(page, companyPage, api, locale, {
+      itineraryId, fixtureTripId: trip.trip_id, travelerCsrfToken: reauthenticated.csrfToken,
+    }, companyPhone, companyUserId);
     const catalogueAfter = await requestBrowserJson(page, '/api/v1/catalog/destinations', 'GET', undefined, undefined, apiTrace);
     if (catalogueAfter.count !== 0) throw new Error('test_fixture_leaked_after_itinerary_edit');
-    const deletedFixture = await requestBrowserJson(
-      page, `/api/v1/conversations/${conversationId}`, 'DELETE', csrf,
-    );
-    if (!deletedFixture.deleted) throw new Error('positive_fixture_conversation_cleanup_failed');
-    const refreshedHistory = page.waitForResponse(response => new URL(response.url()).pathname === '/api/v1/conversations'
-      && response.request().method() === 'GET');
-    await page.locator('.trip-history-heading button').click();
-    await refreshedHistory;
-    const originalTrip = page.getByRole('button', { name: originalRequestText, exact: true });
-    await originalTrip.waitFor({ state: 'visible' });
-    await originalTrip.click();
-    const originalRequestRestored = await page.waitForFunction(
-      expected => document.querySelector('#trip-prompt')?.value === expected,
-      originalRequestText,
-      { timeout: 15_000 },
-    );
-    if (!originalRequestRestored) {
-      throw new Error('original_journey_not_restored_after_positive_itinerary');
+    if (process.env.RAHGARD_MIXED_ITINERARY_E2E !== '1') {
+      const originalTrip = page.getByRole('button', { name: originalRequestText, exact: true });
+      await originalTrip.waitFor({ state: 'visible' });
+      await originalTrip.click();
+      const originalRequestRestored = await page.waitForFunction(
+        expected => document.querySelector('#trip-prompt')?.value === expected,
+        originalRequestText,
+        { timeout: 15_000 },
+      );
+      if (!originalRequestRestored) {
+        throw new Error('original_journey_not_restored_after_positive_itinerary');
+      }
     }
     const positiveApiPaths = [
       ['POST', `/api/v1/trips/${trip.trip_id}/recommendations`],
@@ -2151,10 +2227,12 @@ async function runPersistedFifteenDayFixture(page, api, csrf, locale, screenshot
       }
     }
     return {
-      itineraryId, dayCount: 15, initialStops: 4, initialDayGroupSizes: initialDayCounts, finalStops: 3,
+      itineraryId, fixtureTripId: trip.trip_id, fixtureConversationId: conversationId,
+      dayCount: 15, initialStops: 4, initialDayGroupSizes: initialDayCounts, finalStops: 3, finalSupplementalStops: 1,
       initialUnplannedDays: 13, finalUnplannedDays: 12,
       geographicDayAssignments: { cityClusterDay: cityDay, regionalDay, cityClusterStops: cityFixtureIds.size, regionalStops: 1 },
       ownerRagProbe,
+      companySharing,
       apiTrace: apiTrace.filter(entry => /recommendations|itineraries/.test(entry.path)),
       noInventedScheduleFields: true,
       geoGrouping: 'three pending Shiraz proposal points grouped together and one pending Marvdasht property-reference point grouped separately; coordinates were used only by synthetic in-memory test identities and were not published or returned to travelers',
@@ -2163,6 +2241,115 @@ async function runPersistedFifteenDayFixture(page, api, csrf, locale, screenshot
   } finally {
     await checkedControl(api.controlPort, api.controlToken, { action: 'disable_itinerary_fixture' });
   }
+}
+
+async function verifyMixedItineraryCompanyRevision(page, companyPage, api, locale, fixture, companyPhone, companyUserId) {
+  const displayName = `V2 acceptance Company ${companyPhone.slice(-4)}`;
+  await companyPage.selectOption('#locale', 'en-US');
+  await companyPage.goto(`${webOrigin}/partners`, { waitUntil: 'domcontentloaded' });
+  await companyPage.getByRole('heading', { name: 'Partner workspace' }).waitFor({ state: 'visible' });
+  const organizationForm = companyPage.locator('form.partner-card').filter({
+    has: companyPage.getByRole('heading', { name: 'Company', exact: true }),
+  });
+  await organizationForm.getByLabel('Legal name').fill(displayName);
+  await organizationForm.getByLabel('Display name').fill(displayName);
+  const createPending = companyPage.waitForResponse(response =>
+    new URL(response.url()).pathname === '/api/v1/partners/organizations'
+      && response.request().method() === 'POST');
+  await organizationForm.getByRole('button', { name: 'Register company', exact: true }).click();
+  const createResponse = await createPending;
+  if (createResponse.status() !== 201) throw new Error(`mixed_share_company_registration_${createResponse.status()}`);
+  const organizations = await requestBrowserJson(companyPage, '/api/v1/partners/organizations', 'GET');
+  const organization = organizations.items.find(item => item.display_name === displayName);
+  if (!organization?.organization_id) throw new Error('mixed_share_company_not_persisted');
+  const approved = await controlRequest(api.controlPort, api.controlToken, {
+    action: 'approve_isolated_test_organization', organization_id: organization.organization_id,
+    created_by: companyUserId, display_name: displayName,
+  });
+  if (!approved.ok) throw new Error(`mixed_share_company_approval_${approved.reason ?? 'failed'}`);
+
+  const shareOptions = await requestBrowserJson(page,
+    `/api/v1/partners/trips/${fixture.fixtureTripId}/company-share-options`, 'GET');
+  if (!shareOptions.items.some(item => item.organization_id === organization.organization_id)) {
+    throw new Error('mixed_share_approved_company_not_eligible');
+  }
+  const share = await requestBrowserJson(page,
+    `/api/v1/partners/trips/${fixture.fixtureTripId}/company-shares`, 'POST', fixture.travelerCsrfToken, {
+      organization_ids: [organization.organization_id], recipient_mode: 'selected',
+      consent_confirmed: true, include_original_request: false,
+    });
+  const shareId = share.shares?.[0]?.share_id;
+  if (!share.shared || share.shares?.length !== 1 || !shareId) throw new Error('mixed_share_traveler_consent_failed');
+
+  const revisionsPath = `/api/v1/partners/organizations/${organization.organization_id}/requests/${shareId}/revisions`;
+  const companyInboxPath = `/api/v1/partners/organizations/${organization.organization_id}/requests`;
+  const firstRevisions = await requestBrowserJson(companyPage, revisionsPath, 'GET');
+  const firstInbox = await requestBrowserJson(companyPage, companyInboxPath, 'GET');
+  const first = firstRevisions.items?.find(item => item.revision_number === 1);
+  const firstSnapshot = structuredClone(first?.itinerary_snapshot ?? {});
+  const firstPlan = first?.itinerary_snapshot?.combined_itineraries?.[0];
+  const firstStops = firstPlan?.stops ?? [];
+  if (firstRevisions.items?.length !== 1 || first?.event_kind !== 'request_shared'
+    || firstStops.filter(stop => stop.source_kind === 'catalogue_published').length !== 3
+    || firstStops.filter(stop => stop.source_kind === 'traveler_entered').length !== 1
+    || !firstStops.some(stop => stop.name === 'Traveler-entered acceptance place revised')
+    || !firstStops.filter(stop => stop.source_kind === 'catalogue_published')
+      .every(stop => Array.isArray(stop.source_references))) {
+    throw new Error('mixed_share_initial_snapshot_provenance_failed');
+  }
+  if (!firstInbox.items?.some(item => item.share_id === shareId && item.event_kind === 'request_shared')) {
+    throw new Error('mixed_share_company_inbox_event_missing');
+  }
+  await companyPage.goto(`${webOrigin}/partners?org=${encodeURIComponent(organization.organization_id)}`
+    + `&share=${encodeURIComponent(shareId)}&revision=1&view=itinerary`, { waitUntil: 'domcontentloaded' });
+  const companyPlan = companyPage.locator('.partner-readable-itinerary');
+  await companyPlan.waitFor({ state: 'visible' });
+  const renderedCompanyPlan = await companyPlan.textContent();
+  if (!renderedCompanyPlan?.includes('Traveler-entered acceptance place revised')
+      || (await companyPage.locator('.partner-shared-plan').count()) !== 1) {
+    throw new Error('mixed_share_company_rendered_plan_missing_or_duplicated');
+  }
+
+  const current = await requestBrowserJson(page, `/api/v1/itineraries/${fixture.itineraryId}`, 'GET');
+  const updatedSupplemental = current.supplemental_stops.map(stop => ({
+    supplemental_stop_id: stop.supplemental_stop_id, name: 'Traveler-entered place revised after sharing',
+    day_number: stop.day_number, stop_order: stop.stop_order, notes_by_locale: stop.notes_by_locale ?? {},
+  }));
+  const update = await requestBrowserJson(page, `/api/v1/itineraries/${fixture.itineraryId}`, 'PUT', fixture.travelerCsrfToken, {
+    expected_revision: current.revision,
+    title_by_locale: current.title_by_locale ?? {},
+    stops: current.stops.map(stop => ({ recommendation_id: stop.recommendation_id,
+      day_number: stop.day_number, stop_order: stop.stop_order, notes_by_locale: stop.notes_by_locale ?? {} })),
+    supplemental_stops: updatedSupplemental,
+  });
+  if (update.revision !== current.revision + 1) throw new Error('mixed_share_post_share_itinerary_edit_not_saved');
+
+  const finalRevisions = await requestBrowserJson(companyPage, revisionsPath, 'GET');
+  const finalInbox = await requestBrowserJson(companyPage, companyInboxPath, 'GET');
+  const latest = finalRevisions.items?.find(item => item.revision_number === 2);
+  const latestStops = latest?.itinerary_snapshot?.combined_itineraries?.[0]?.stops ?? [];
+  if (finalRevisions.items?.length !== 2 || latest?.event_kind !== 'request_revised'
+    || !latestStops.some(stop => stop.name === 'Traveler-entered place revised after sharing')
+    || latestStops.filter(stop => stop.source_kind === 'catalogue_published').length !== 3
+    || latestStops.filter(stop => stop.source_kind === 'traveler_entered').length !== 1
+    || JSON.stringify(firstSnapshot) !== JSON.stringify(finalRevisions.items
+      .find(item => item.revision_number === 1)?.itinerary_snapshot)
+    || !finalInbox.items?.some(item => item.share_id === shareId && item.event_kind === 'request_revised')) {
+    throw new Error('mixed_share_single_revision_or_immutable_history_failed');
+  }
+  await companyPage.goto(`${webOrigin}/partners?org=${encodeURIComponent(organization.organization_id)}`
+    + `&share=${encodeURIComponent(shareId)}&revision=2&view=itinerary`, { waitUntil: 'domcontentloaded' });
+  await companyPage.locator('.partner-readable-itinerary').waitFor({ state: 'visible' });
+  if (!(await companyPage.locator('.partner-readable-itinerary').textContent())
+    ?.includes('Traveler-entered place revised after sharing')) {
+    throw new Error('mixed_share_revised_plan_not_visible_to_company');
+  }
+  return {
+    companyRegistration: createResponse.status(), companyApprovedAndEligible: true,
+    consentedShare: true, initialRevision: { count: 1, canonicalStops: 3, travelerStops: 1 },
+    companyRenderedCombinedPlanOnce: true, postEditRevisionCount: finalRevisions.items.length,
+    latestEvent: latest.event_kind, previousSnapshotImmutable: true,
+  };
 }
 
 
@@ -2429,10 +2616,32 @@ async function runGeoCatalogueLocale(browser, api, locale, audit, artifactRoot) 
 async function appendPersianFollowUp(page, conversationId, tripId, content) {
   await page.locator('#trip-follow-up').fill(content);
   const path = `/api/v1/conversations/${conversationId}/messages`;
+  const observed = [];
+  const onRequest = request => {
+    const url = new URL(request.url());
+    if (url.origin === webOrigin && url.pathname.startsWith('/api/v1/')) {
+      observed.push(`${request.method()}:${url.pathname === path ? 'conversation_messages' : 'other_api'}:sent`);
+    }
+  };
+  const onResponse = response => {
+    const url = new URL(response.url());
+    if (url.origin === webOrigin && url.pathname.startsWith('/api/v1/')) {
+      observed.push(`${response.request().method()}:${url.pathname === path ? 'conversation_messages' : 'other_api'}:${response.status()}`);
+    }
+  };
+  page.on('request', onRequest);
+  page.on('response', onResponse);
   const responsePending = page.waitForResponse(response =>
-    new URL(response.url()).pathname === path && response.request().method() === 'POST');
-  await page.locator('.conversation-local-action button').click();
+    new URL(response.url()).pathname === path && response.request().method() === 'POST')
+    .catch(() => { throw new Error(`followup_response_missing_${observed.slice(-8).join('_') || 'no_api_requests'}`); });
+  const saveWithoutAi = page.locator('.conversation-local-action');
+  if (!await saveWithoutAi.evaluate(element => element.open)) {
+    await saveWithoutAi.locator('summary').click();
+  }
+  await saveWithoutAi.locator('button').click();
   const response = await responsePending;
+  page.off('request', onRequest);
+  page.off('response', onResponse);
   const body = await response.json();
   const submitted = response.request().postDataJSON()?.extracted_requirements;
   if (response.status() !== 201 || !response.headers()['cache-control']?.includes('no-store')
@@ -2454,7 +2663,6 @@ async function appendPersianFollowUp(page, conversationId, tripId, content) {
 async function verifySimulatedAssistant(page, api, locale, conversationId, tripId, csrf, expectedTripVersion, expectedConversationVersion, expectedDuration) {
   const before = await checkedControl(api.controlPort, api.controlToken, { action: 'assistant_call_count' });
   const assistantButton = page.locator('.assistant-controls > button');
-  if (!(await assistantButton.isEnabled())) throw new Error('assistant_blocked_without_redundant_ai_consent');
   const destinationByLocale = { 'fa-IR': '\u0634\u06cc\u0631\u0627\u0632', 'en-US': 'Shiraz', ar: 'Shiraz' };
   const prompt = {
     'fa-IR': '\u0628\u0631\u0627\u06cc \u0633\u0641\u0631 2 \u0631\u0648\u0632 \u0633\u0641\u0631 \u0628\u0647 \u0634\u06cc\u0631\u0627\u0632 \u067e\u06cc\u0634\u0646\u0647\u0627\u062f \u0628\u062f\u0647.',
@@ -2463,6 +2671,7 @@ async function verifySimulatedAssistant(page, api, locale, conversationId, tripI
   }[locale];
   const expectedCandidateDestination = destinationByLocale[locale];
   await page.locator('#trip-follow-up').fill(prompt);
+  if (!(await assistantButton.isEnabled())) throw new Error('assistant_blocked_after_prompt_without_redundant_ai_consent');
   const path = '/api/v1/conversations/' + conversationId + '/assistant-turns';
   const responsePending = page.waitForResponse(response =>
     new URL(response.url()).pathname === path && response.request().method() === 'POST');
@@ -3869,9 +4078,24 @@ async function runLocaleJourney(browser, api, locale, audit, artifactRoot) {
     }
 
     const recommendationResponsePromise = pageA.waitForResponse(response => new URL(response.url()).pathname === `/api/v1/trips/${tripId}/recommendations`
-      && response.request().method() === 'POST');
-    await pageA.getByRole('button', { name: copy.find }).click();
-    const recommendationResponse = await recommendationResponsePromise;
+      && response.request().method() === 'POST', { timeout: 8_000 })
+      .then(response => ({ response }), error => ({ error }));
+    const findButton = pageA.getByRole('button', { name: copy.find });
+    await findButton.click();
+    const recommendationWait = await recommendationResponsePromise;
+    if (!recommendationWait.response) {
+      const state = await pageA.evaluate(() => ({
+        findButtons: [...document.querySelectorAll('button')].filter(button => /Find recommendations|Find travel ideas|Find verified places/i.test(button.textContent ?? ''))
+          .map(button => ({ text: button.textContent?.trim(), disabled: button.disabled })),
+        duration: document.querySelector('#profile-duration')?.value ?? null,
+        journeyErrors: [...document.querySelectorAll('.journey-error,[role="alert"]')].map(element => element.textContent?.trim()).filter(Boolean),
+        status: [...document.querySelectorAll('[role="status"]')].map(element => element.textContent?.trim()).filter(Boolean).slice(-5),
+      }));
+      const current = await pageA.request.get(`${webOrigin}/api/v1/trips/${tripId}`);
+      const saved = await current.json();
+      throw new Error(`recommendation_button_did_not_send_${JSON.stringify({ state, status: current.status(), version: saved.version, confirmed: Object.keys(saved.confirmed_requirements ?? {}).length })}`);
+    }
+    const recommendationResponse = recommendationWait.response;
     const recommendation = await recommendationResponse.json();
     const budgetAssessment = recommendation.requirement_assessments?.find(item => item.field === 'budget');
     const preferenceAssessment = recommendation.requirement_assessments?.find(item => item.field === 'soft_preference');
@@ -3916,7 +4140,7 @@ async function runLocaleJourney(browser, api, locale, audit, artifactRoot) {
     await pageA.reload({ waitUntil: 'domcontentloaded' });
     await pageA.locator('.auth-signed-in').waitFor({ state: 'visible' });
     if (!(await reloadMe).headers()['cache-control']?.includes('no-store')) throw new Error(`auth_me_not_no_store_${locale}`);
-    await pageA.locator('.history-trip > button').first().click();
+    await pageA.locator(`.history-trip[data-trip-id="${tripId}"] > button`).first().click();
     // The initial request and the assistant follow-up are two distinct user
     // messages. Check both explicitly instead of waiting on an ambiguous
     // multi-element locator (Playwright strict mode).
@@ -3997,9 +4221,23 @@ async function runLocaleJourney(browser, api, locale, audit, artifactRoot) {
     // PostgreSQL. Its four synthetic identities exist only in the isolated
     // traveler dependency; no positive API calls are intercepted.
     const positiveItinerary = await runPersistedFifteenDayFixture(
-      pageA, api, csrfA, locale, artifactLocale, copy.prompt,
+      pageA, pageB, api, csrfA, locale, artifactLocale, copy.prompt, phones[0], ownerA, phones[1], ownerB,
+      token => { csrfA = token; },
     );
     localeChecks = true;
+    if (process.env.RAHGARD_MIXED_ITINERARY_E2E === '1') {
+      const postJourneyCatalogue = await pageA.request.get(`${webOrigin}/api/v1/catalog/destinations`);
+      const postJourneyCatalogueBody = await postJourneyCatalogue.json();
+      if (postJourneyCatalogue.status() !== 200 || postJourneyCatalogueBody.count !== 0) {
+        throw new Error('mixed_test_fixture_leaked_into_public_catalogue');
+      }
+      return {
+        locale, productionCatalogueEmptyVerified: emptyResultVerified,
+        productionCatalogueCount, recommendationOutcome, recommendationReasonCode,
+        unresolvedFields, consentSnapshotVerified,
+        positiveItinerary, ownerAndCsrfVerified, localeChecks,
+      };
+    }
     const productionAgain = await pageA.request.get(`${webOrigin}/api/v1/catalog/destinations`);
     const productionAgainBody = await productionAgain.json();
     if (productionAgain.status() !== 200 || productionAgainBody.count !== 0) {
@@ -4227,6 +4465,48 @@ async function main() {
         { encoding: 'utf8', flag: 'wx' });
       console.log(JSON.stringify({ status: report.status, mode: report.mode,
         locales: results.map(result => result.locale), artifactRoot }));
+      return;
+    }
+    if (process.env.RAHGARD_MIXED_ITINERARY_E2E === '1') {
+      const journey = await runLocaleJourney(browser, api, 'en-US', audit, artifactRoot);
+      if (audit.successfulExternalResponses || audit.pageErrors) {
+        throw new Error('mixed_itinerary_external_response_or_browser_runtime_error');
+      }
+      const report = {
+        status: 'passed', mode: 'mixed_itinerary_company_revision_disposable_acceptance',
+        browser: `Chromium ${browser.version()}`,
+        database: { name: process.env.AUTH_TEST_DATABASE_NAME, host: '127.0.0.1', majorVersion: 17, markerValidated: true },
+        chat: { mode: 'simulated in-process gateway', liveProviderCalls: 0 },
+        journey: {
+          locale: journey.locale, tripConversationPersisted: true,
+          itinerary: {
+            dayCount: journey.positiveItinerary.dayCount,
+            initialStops: journey.positiveItinerary.initialStops,
+            finalStops: journey.positiveItinerary.finalStops,
+            finalSupplementalStops: journey.positiveItinerary.finalSupplementalStops,
+            initialUnplannedDays: journey.positiveItinerary.initialUnplannedDays,
+            finalUnplannedDays: journey.positiveItinerary.finalUnplannedDays,
+            apiStatuses: journey.positiveItinerary.apiTrace.map(entry => ({
+              method: entry.method,
+              endpoint: /recommendations/.test(entry.path) ? 'trip_recommendations' : 'itinerary',
+              status: entry.status,
+            })),
+          },
+          companySharing: journey.positiveItinerary.companySharing,
+          tenantIsolation: journey.ownerAndCsrfVerified,
+        },
+        screenshots: [
+          `${journey.locale}/mixed-itinerary-${journey.locale}-390.png`,
+          `${journey.locale}/partial-${journey.locale}-390.png`,
+          `${journey.locale}/partial-${journey.locale}-1440.png`,
+        ],
+        audit: { externalRequestsBlocked: audit.externalRequests, successfulExternalResponses: 0, pageErrors: 0 },
+        safety: 'Fresh disposable PostgreSQL 17 through migration 0031; simulated Chat only; no VPS or production records used.',
+      };
+      writeFileSync(resolve(artifactRoot, 'report.json'), `${JSON.stringify(report, null, 2)}\n`, { encoding: 'utf8', flag: 'wx' });
+      console.log(JSON.stringify({ status: report.status, mode: report.mode,
+        companyRevisionCount: journey.positiveItinerary.companySharing?.postEditRevisionCount,
+        artifactRoot }));
       return;
     }
     const results = [];

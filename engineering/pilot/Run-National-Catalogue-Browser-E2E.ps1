@@ -3,7 +3,7 @@
 [CmdletBinding()]
 param(
   [string]$ArchivePath,
-  [ValidateSet('simulated','lm_studio','remote_vllm','forced_outage')][string]$ChatProvider = 'simulated',
+  [ValidateSet('simulated','lm_studio','remote_vllm','forced_outage','mixed_itinerary')][string]$ChatProvider = 'simulated',
   [string]$ChatEndpoint,
   [string]$ChatModel,
   [ValidateRange(1024,65535)][int]$ChatLoopbackPort = 1234
@@ -12,7 +12,7 @@ $ErrorActionPreference = 'Stop'
 $ProjectRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $Runner = Join-Path $ProjectRoot 'engineering\database-prep\scripts\Start-Disposable-Mvp-E2E.ps1'
 $container = $null
-$keys = @('DATABASE_PASSWORD','AUTH_INTEGRATION_TESTS','AUTH_TEST_DATABASE_HOST','AUTH_TEST_DATABASE_PORT','AUTH_TEST_DATABASE_NAME','AUTH_TEST_DATABASE_USER','AUTH_TEST_DATABASE_PASSWORD','AUTH_TEST_DATABASE_OWNER_PASSWORD','AUTH_TEST_DATABASE_MARKER','AI_TOURISM_MVP_E2E_CONTAINER','RAHGARD_NATIONAL_CATALOGUE_E2E','RAHGARD_OWNER_ARCHIVE_PATH','RAHGARD_REAL_CHAT_PROVIDER','RAHGARD_REAL_CHAT_ENDPOINT','RAHGARD_REAL_CHAT_MODEL','RAHGARD_REAL_CHAT_TOKEN','RAHGARD_REAL_CHAT_LOOPBACK_HTTP_PORT','ASSISTANT_INTEGRATION_TESTS','TOURISM_RAG_ENABLED','RAHGARD_PLATFORM_MFA_POSTGRES_TESTS')
+$keys = @('DATABASE_PASSWORD','AUTH_INTEGRATION_TESTS','AUTH_TEST_DATABASE_HOST','AUTH_TEST_DATABASE_PORT','AUTH_TEST_DATABASE_NAME','AUTH_TEST_DATABASE_USER','AUTH_TEST_DATABASE_PASSWORD','AUTH_TEST_DATABASE_OWNER_PASSWORD','AUTH_TEST_DATABASE_MARKER','AI_TOURISM_MVP_E2E_CONTAINER','RAHGARD_NATIONAL_CATALOGUE_E2E','RAHGARD_MIXED_ITINERARY_E2E','RAHGARD_OWNER_ARCHIVE_PATH','RAHGARD_REAL_CHAT_PROVIDER','RAHGARD_REAL_CHAT_ENDPOINT','RAHGARD_REAL_CHAT_MODEL','RAHGARD_REAL_CHAT_TOKEN','RAHGARD_REAL_CHAT_LOOPBACK_HTTP_PORT','ASSISTANT_INTEGRATION_TESTS','TOURISM_RAG_ENABLED','RAHGARD_PLATFORM_MFA_POSTGRES_TESTS')
 $before = @{}; foreach ($key in $keys) { $before[$key] = [Environment]::GetEnvironmentVariable($key,'Process') }
 if ($ChatProvider -eq 'simulated') {
   if (-not $ArchivePath) { throw 'Simulated national-catalogue mode requires the audited archive path.' }
@@ -37,7 +37,7 @@ else {
     if (-not $realChatToken) { $realChatToken = [Environment]::GetEnvironmentVariable('INTERNAL_CHAT_TOKEN','Process') }
     if (-not $realChatToken) { throw 'Remote vLLM acceptance is blocked: no authorized provider token is configured in the process environment.' }
   }
-  else {
+  elseif ($ChatProvider -eq 'forced_outage') {
     if ($ChatLoopbackPort -eq 1234) { $ChatLoopbackPort = 1235 }
     $probe = New-Object System.Net.Sockets.TcpClient
     try {
@@ -50,12 +50,18 @@ else {
     $ChatModel = 'forced-unavailable-test'
     $realChatToken = 'local-fallback-test-sentinel'
   }
-  [Environment]::SetEnvironmentVariable('RAHGARD_REAL_CHAT_PROVIDER',$ChatProvider,'Process')
-  [Environment]::SetEnvironmentVariable('RAHGARD_REAL_CHAT_ENDPOINT',$ChatEndpoint,'Process')
-  [Environment]::SetEnvironmentVariable('RAHGARD_REAL_CHAT_MODEL',$ChatModel,'Process')
-  [Environment]::SetEnvironmentVariable('RAHGARD_REAL_CHAT_TOKEN',$realChatToken,'Process')
-  if ($ChatProvider -in @('lm_studio','forced_outage')) {
-    [Environment]::SetEnvironmentVariable('RAHGARD_REAL_CHAT_LOOPBACK_HTTP_PORT',[string]$ChatLoopbackPort,'Process')
+  if ($ChatProvider -eq 'mixed_itinerary') {
+    foreach ($key in @('RAHGARD_REAL_CHAT_PROVIDER','RAHGARD_REAL_CHAT_ENDPOINT','RAHGARD_REAL_CHAT_MODEL','RAHGARD_REAL_CHAT_TOKEN','RAHGARD_REAL_CHAT_LOOPBACK_HTTP_PORT')) {
+      [Environment]::SetEnvironmentVariable($key,$null,'Process')
+    }
+  } else {
+    [Environment]::SetEnvironmentVariable('RAHGARD_REAL_CHAT_PROVIDER',$ChatProvider,'Process')
+    [Environment]::SetEnvironmentVariable('RAHGARD_REAL_CHAT_ENDPOINT',$ChatEndpoint,'Process')
+    [Environment]::SetEnvironmentVariable('RAHGARD_REAL_CHAT_MODEL',$ChatModel,'Process')
+    [Environment]::SetEnvironmentVariable('RAHGARD_REAL_CHAT_TOKEN',$realChatToken,'Process')
+    if ($ChatProvider -in @('lm_studio','forced_outage')) {
+      [Environment]::SetEnvironmentVariable('RAHGARD_REAL_CHAT_LOOPBACK_HTTP_PORT',[string]$ChatLoopbackPort,'Process')
+    }
   }
 }
 function Hex([int]$Length) {
@@ -138,6 +144,7 @@ GRANT UPDATE(status,updated_at) ON knowledge.destinations TO rahgard_pilot_geo_e
   try { $markerHash = [BitConverter]::ToString($markerHasher.ComputeHash([Text.Encoding]::ASCII.GetBytes($marker))).Replace('-','').ToLowerInvariant() }
   finally { $markerHasher.Dispose() }
   $qaDecisionHash = 'a' * 64
+  if ($ChatProvider -ne 'mixed_itinerary') {
   $authorizeGeo = @'
 \set ON_ERROR_STOP on
 \getenv marker_hash RAHGARD_TEST_MARKER_HASH
@@ -164,6 +171,7 @@ SELECT operations.apply_private_geo_approval('unesco-persepolis-v1', :'decision_
 '@
   $publishedBase = $publishGeo | & docker exec -i -e "PGPASSWORD=$publisherPassword" -e "RAHGARD_TEST_MARKER_HASH=$markerHash" -e "RAHGARD_TEST_DECISION_HASH=$qaDecisionHash" $container psql -h 127.0.0.1 -X -q -A -t -v ON_ERROR_STOP=1 -U rahgard_pilot_geo_publisher -d $migrationTarget
   if ($LASTEXITCODE -ne 0 -or ($publishedBase | Out-String).Trim() -ne 't') { throw 'Isolated owner-approved Persepolis activation failed.' }
+  }
   # Exercise the server-authoritative Owner/Provider schema branch. Migrations
   # 0014/0015 are the separate local-owner/local-provider implementation and
   # create the same ai_provider schema that 0027 intentionally requires to be
@@ -261,6 +269,21 @@ SELECT operations.apply_private_geo_approval('unesco-persepolis-v1', :'decision_
   $h28 = Apply '028_server_ai_provider_actor_context' 'engineering/pilot/sql/028_server_ai_provider_actor_context.sql' 'ai_tourism_owner' $env:AUTH_TEST_DATABASE_OWNER_PASSWORD @{ RAHGARD_PILOT_MIGRATION_0027_SHA256=$h27Expected; RAHGARD_PILOT_MIGRATION_0028_SHA256=$h28Expected }
   $migration28Assertions = (Psql $migrationTarget "SELECT (SELECT sha256 FROM system.schema_migrations WHERE migration_id='0028_server_ai_provider_actor_context')='$h28Expected', (SELECT count(*)=27 FROM system.schema_migrations), (SELECT max(migration_id)='0028_server_ai_provider_actor_context' FROM system.schema_migrations), has_function_privilege((SELECT pg_get_userbyid(proowner) FROM pg_proc WHERE oid='identity.has_ai_provider_admin_capability(uuid)'::regprocedure),'partner.current_actor_id()','EXECUTE'), has_function_privilege((SELECT pg_get_userbyid(proowner) FROM pg_proc WHERE oid='identity.has_ai_provider_admin_capability(uuid)'::regprocedure),'identity.has_platform_admin_capability(uuid)','EXECUTE'), has_function_privilege('ai_tourism_app','partner.current_actor_id()','EXECUTE'), NOT has_function_privilege('rahgard_pilot_geo_publisher','partner.current_actor_id()','EXECUTE'), NOT EXISTS(SELECT 1 FROM aclexplode((SELECT proacl FROM pg_proc WHERE oid='partner.current_actor_id()'::regprocedure)) a WHERE a.grantee=0 AND a.privilege_type='EXECUTE'), NOT EXISTS(SELECT 1 FROM aclexplode((SELECT proacl FROM pg_proc WHERE oid='identity.has_platform_admin_capability(uuid)'::regprocedure)) a WHERE a.grantee=0 AND a.privilege_type='EXECUTE')") | Out-String
   if (($migration28Assertions -join '').Trim() -ne 't|t|t|t|t|t|t|t|t') { throw "Migration 0028 assertions failed (ledger, exact function-owner grants, or PUBLIC isolation): $migration28Assertions" }
+  $h29File = Join-Path $ProjectRoot 'engineering/pilot/sql/029_server_operator_owner_bootstrap.sql'
+  $h29Expected = (Get-FileHash -LiteralPath $h29File -Algorithm SHA256).Hash.ToLowerInvariant()
+  $h29 = Apply '029_server_operator_owner_bootstrap' 'engineering/pilot/sql/029_server_operator_owner_bootstrap.sql' 'ai_tourism_owner' $env:AUTH_TEST_DATABASE_OWNER_PASSWORD @{ RAHGARD_PILOT_MIGRATION_0028_SHA256=$h28Expected; RAHGARD_PILOT_MIGRATION_0029_SHA256=$h29Expected }
+  $migration29Assertions = (Psql $migrationTarget "SELECT (SELECT sha256 FROM system.schema_migrations WHERE migration_id='0029_server_operator_owner_bootstrap')='$h29Expected', (SELECT count(*)=28 FROM system.schema_migrations), (SELECT max(migration_id)='0029_server_operator_owner_bootstrap' FROM system.schema_migrations), (SELECT NOT attnotnull FROM pg_attribute WHERE attrelid='partner.platform_grants'::regclass AND attname='granted_by' AND NOT attisdropped), NOT has_table_privilege('ai_tourism_app','identity.server_operator_events','INSERT')") | Out-String
+  if (($migration29Assertions -join '').Trim() -ne 't|t|t|t|t') { throw "Migration 0029 assertions failed (operator bootstrap actor boundary): $migration29Assertions" }
+  $h30File = Join-Path $ProjectRoot 'engineering/pilot/sql/030_server_operator_provider_admin_grant.sql'
+  $h30Expected = (Get-FileHash -LiteralPath $h30File -Algorithm SHA256).Hash.ToLowerInvariant()
+  $h30 = Apply '030_server_operator_provider_admin_grant' 'engineering/pilot/sql/030_server_operator_provider_admin_grant.sql' 'ai_tourism_owner' $env:AUTH_TEST_DATABASE_OWNER_PASSWORD @{ RAHGARD_PILOT_MIGRATION_0028_SHA256=$h28Expected; RAHGARD_PILOT_MIGRATION_0029_SHA256=$h29Expected; RAHGARD_PILOT_MIGRATION_0030_SHA256=$h30Expected }
+  $migration30Assertions = (Psql $migrationTarget "SELECT (SELECT sha256 FROM system.schema_migrations WHERE migration_id='0030_server_operator_provider_admin_grant')='$h30Expected', (SELECT count(*)=29 FROM system.schema_migrations), (SELECT max(migration_id)='0030_server_operator_provider_admin_grant' FROM system.schema_migrations), NOT has_table_privilege('ai_tourism_app','identity.ai_provider_admin_grants','SELECT'), NOT has_table_privilege('ai_tourism_app','identity.ai_provider_admin_grant_events','INSERT')") | Out-String
+  if (($migration30Assertions -join '').Trim() -ne 't|t|t|t|t') { throw "Migration 0030 assertions failed (provider grant remains operator-only): $migration30Assertions" }
+  $h31File = Join-Path $ProjectRoot 'engineering/pilot/sql/031_mixed_itinerary_provenance.sql'
+  $h31Expected = (Get-FileHash -LiteralPath $h31File -Algorithm SHA256).Hash.ToLowerInvariant()
+  $h31 = Apply '031_mixed_itinerary_provenance' 'engineering/pilot/sql/031_mixed_itinerary_provenance.sql' 'ai_tourism_owner' $env:AUTH_TEST_DATABASE_OWNER_PASSWORD @{ RAHGARD_PILOT_MIGRATION_0030_SHA256=$h30Expected; RAHGARD_PILOT_MIGRATION_0031_SHA256=$h31Expected }
+  $migration31Assertions = (Psql $migrationTarget "SELECT (SELECT sha256 FROM system.schema_migrations WHERE migration_id='0031_mixed_itinerary_provenance')='$h31Expected', (SELECT count(*)=30 FROM system.schema_migrations), (SELECT max(migration_id)='0031_mixed_itinerary_provenance' FROM system.schema_migrations), (SELECT count(*)=1 FROM pg_attribute WHERE attrelid='travel.itineraries'::regclass AND attname='supplemental_stops' AND NOT attisdropped), (SELECT count(*)=1 FROM pg_attribute WHERE attrelid='travel.itinerary_stops'::regclass AND attname='source_snapshot' AND NOT attisdropped), has_function_privilege('ai_tourism_app','travel.valid_supplemental_itinerary_stops(jsonb,integer)','EXECUTE'), (SELECT count(*)=1 FROM pg_trigger WHERE tgrelid='travel.itineraries'::regclass AND tgname='trg_mixed_itinerary_stop_positions' AND tgenabled='O')") | Out-String
+  if (($migration31Assertions -join '').Trim() -ne 't|t|t|t|t|t|t') { throw "Migration 0031 assertions failed (mixed itinerary schema and constraints): $migration31Assertions" }
   # Evaluate the real admin capability query as the least-privilege app role
   # before starting Chromium. This exposes the PostgreSQL SQLSTATE for a
   # database permission regression that the HTTP boundary intentionally maps
@@ -296,19 +319,23 @@ ROLLBACK;
     $env:RAHGARD_OWNER_ARCHIVE_PATH = (Resolve-Path -LiteralPath $ArchivePath).Path
   }
   else {
-    $env:RAHGARD_REAL_CHAT_PROVIDER = $ChatProvider
+    if ($ChatProvider -ne 'mixed_itinerary') { $env:RAHGARD_REAL_CHAT_PROVIDER = $ChatProvider }
+    if ($ChatProvider -in @('forced_outage','mixed_itinerary')) { $env:RAHGARD_MIXED_ITINERARY_E2E = '1' }
   }
   Push-Location (Join-Path $ProjectRoot 'frontend')
   try { node scripts/traveler-e2e.mjs; if ($LASTEXITCODE -ne 0) { throw 'National-catalogue browser acceptance failed.' } }
   finally { Pop-Location }
   if ($ChatProvider -eq 'simulated') {
-    Write-Host "PASS: full app migrations 0013-0028 without legacy 0014/0015 (ledger rows=$migrationCount) and authenticated national-catalogue Chromium journey completed in isolated PG17." -ForegroundColor Green
+    Write-Host "PASS: full app migrations 0013-0031 without legacy 0014/0015 (ledger rows=$migrationCount) and authenticated national-catalogue Chromium journey completed in isolated PG17." -ForegroundColor Green
   }
   elseif ($ChatProvider -eq 'forced_outage') {
-    Write-Host "PASS: production Chat adapter failure and deterministic fallback were exercised through authenticated Chromium/FastAPI on disposable PG17 through 0028 (without legacy 0014/0015; ledger rows=$migrationCount)." -ForegroundColor Green
+    Write-Host "PASS: production Chat adapter failure and deterministic fallback were exercised through authenticated Chromium/FastAPI on disposable PG17 through 0031 (without legacy 0014/0015; ledger rows=$migrationCount)." -ForegroundColor Green
+  }
+  elseif ($ChatProvider -eq 'mixed_itinerary') {
+    Write-Host "PASS: authenticated traveler, mixed itinerary and company-share revision Chromium journey completed with simulated Chat on disposable PG17 through 0031 (without legacy 0014/0015; ledger rows=$migrationCount)." -ForegroundColor Green
   }
   else {
-    Write-Host "PASS: authenticated real-provider Chromium journey via $ChatProvider completed on disposable PG17 through migration 0028 (without legacy 0014/0015; ledger rows=$migrationCount); no persistent database or VPS was used." -ForegroundColor Green
+    Write-Host "PASS: authenticated real-provider Chromium journey via $ChatProvider completed on disposable PG17 through migration 0031 (without legacy 0014/0015; ledger rows=$migrationCount); no persistent database or VPS was used." -ForegroundColor Green
   }
 }
 finally {

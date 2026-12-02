@@ -140,9 +140,11 @@ def _approve_isolated_test_organization(
     database: dict[str, Any], organization_id: str, created_by: str, display_name: str,
 ) -> tuple[bool, str]:
     """Mark only the browser-created acceptance organization eligible in disposable PG."""
-    provider_test = os.environ.get("RAHGARD_REAL_CHAT_PROVIDER", "").strip().lower() in {
+    provider = os.environ.get("RAHGARD_REAL_CHAT_PROVIDER", "").strip().lower()
+    mixed_itinerary_test = os.environ.get("RAHGARD_MIXED_ITINERARY_E2E") == "1"
+    provider_test = provider in {
         "lm_studio", "remote_vllm",
-    }
+    } or (mixed_itinerary_test and provider in {"", "forced_outage"})
     national_test = os.environ.get("RAHGARD_NATIONAL_CATALOGUE_E2E") == "1"
     if not (provider_test or national_test):
         return False, "test_mode_disabled"
@@ -883,7 +885,27 @@ def main() -> None:
     # Their fake provenance is explicitly marked and never enters the approved
     # production projection. The private loopback control socket gates access.
     _SAFE_PHASE = "fixture_query"
-    with psycopg.connect(**database, connect_timeout=2, row_factory=dict_row) as connection:
+    # Synthetic itinerary fixture identities are filtered by application-role
+    # RLS. Read only their destination IDs under the disposable DB owner after
+    # independently checking the private marker; never weaken production RLS.
+    owner_password = os.environ.get("AUTH_TEST_DATABASE_OWNER_PASSWORD", "")
+    if not owner_password:
+        raise RuntimeError("E2E precondition failed: isolated owner fixture-read credential is missing")
+    with psycopg.connect(
+        **{**database, "user": "ai_tourism_owner", "password": owner_password},
+        connect_timeout=2, row_factory=dict_row,
+    ) as connection:
+        identity = connection.execute(
+            """SELECT current_database() AS database_name,
+                      (SELECT COUNT(*) FROM public.ai_tourism_auth_test_marker) AS marker_count,
+                      (SELECT MIN(marker_value) FROM public.ai_tourism_auth_test_marker) AS marker_value"""
+        ).fetchone()
+        if (identity["database_name"] != database["dbname"] or identity["marker_count"] != 1
+                or not __import__("hmac").compare_digest(
+                    identity["marker_value"] or "", os.environ.get("AUTH_TEST_DATABASE_MARKER", "")
+                )):
+            _SAFE_PHASE = "fixture_marker_check_failed"
+            raise RuntimeError("fixture_marker_check_failed")
         published_count = connection.execute(
             "SELECT COUNT(*) AS n FROM knowledge.production_destinations"
         ).fetchone()["n"]
@@ -1038,5 +1060,9 @@ if __name__ == "__main__":
         main()
     except Exception as exc:
         # Diagnostics are stable and must never contain credentials or IDs.
-        sys.stderr.write(f"E2E server failed closed: {type(exc).__name__} phase={_SAFE_PHASE}\n")
+        sqlstate = getattr(exc, "sqlstate", None)
+        safe_state = sqlstate if isinstance(sqlstate, str) and re.fullmatch(r"[0-9A-Z]{5}", sqlstate) else "none"
+        reason = exc.args[0] if isinstance(exc, RuntimeError) and exc.args else ""
+        safe_reason = reason if isinstance(reason, str) and re.fullmatch(r"fixture_[a-z0-9_]+", reason) else "none"
+        sys.stderr.write(f"E2E server failed closed: {type(exc).__name__} phase={_SAFE_PHASE} sqlstate={safe_state} reason={safe_reason}\n")
         raise SystemExit(2)
