@@ -67,8 +67,8 @@ counts = output(['docker','exec',db_container,'psql','-XqAt','-F','|',*target,'-
 require(counts == expected['aggregate_counts_text'], 'AGGREGATE_COUNTS')
 size_text = output(['docker','exec',db_container,'psql','-XqAt',*target,'-c','SELECT pg_database_size(current_database())'],'DATABASE_SIZE')
 require(size_text.isdigit() and 0 < int(size_text) <= expected['max_database_bytes'], 'DATABASE_SIZE')
-password = bytes.fromhex(PASSPHRASE_HEX)
-assert len(password) == 32
+password = PASSPHRASE_HEX.encode('ascii')
+assert len(password) == 64
 read_fd, write_fd = os.pipe()
 os.write(write_fd, password)
 os.close(write_fd)

@@ -145,6 +145,10 @@ def test_backup_stream_is_bound_to_exact_topology_and_read_only_snapshot():
     assert "pg_dump" in REMOTE and "system.schema_migrations" in REMOTE
     assert "rahgard-pilot-db" not in REMOTE
     assert MAX_ENCRYPTED_BYTES == 1024 * 1024 * 1024
+    # OpenSSL -pass fd consumes the same ASCII-hex passphrase persisted by the
+    # verifier; raw bytes.fromhex() would produce an undecryptable archive.
+    assert "password = PASSPHRASE_HEX.encode('ascii')" in REMOTE
+    assert "assert len(password) == 64" in REMOTE
 
 
 def test_host_backup_transfer_requires_matching_sha_hmac_and_recovery_material():
