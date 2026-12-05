@@ -497,6 +497,49 @@ class _ControlHandler(socketserver.StreamRequestHandler):
                     "route": {"scheme": "simulated", "host": None, "port": None,
                               "model_id": "simulated-test-gateway"},
                 }
+            elif action == "gap_fill_call_status":
+                result = {
+                    "ok": True,
+                    "enabled": self.server.gap_fill_runtime is not None,
+                    "simulated": self.server.gap_fill_runtime is not None,
+                    "calls": self.server.gap_fill_runtime.call_count if self.server.gap_fill_runtime else 0,
+                    "failure_type": self.server.gap_fill_runtime.failure_type if self.server.gap_fill_runtime else None,
+                    "sqlstate": self.server.gap_fill_runtime.sqlstate if self.server.gap_fill_runtime else None,
+                }
+            elif action == "gap_fill_database_snapshot":
+                itinerary_id = str(command.get("itinerary_id", ""))
+                proposal_id = str(command.get("proposal_id", ""))
+                if (not self.server.gap_fill_runtime or not re.fullmatch(r"[0-9a-fA-F-]{36}", itinerary_id)
+                        or not re.fullmatch(r"[0-9a-fA-F-]{36}", proposal_id)):
+                    result = {"ok": False}
+                else:
+                    owner_password = os.environ.get("AUTH_TEST_DATABASE_OWNER_PASSWORD", "")
+                    marker = os.environ.get("AUTH_TEST_DATABASE_MARKER", "")
+                    with psycopg.connect(**{**self.server.database, "user": "ai_tourism_owner",
+                                             "password": owner_password}, connect_timeout=2,
+                                         row_factory=dict_row) as connection:
+                        identity = connection.execute(
+                            """SELECT current_database() AS db,
+                                      (SELECT count(*) FROM public.ai_tourism_auth_test_marker) AS marker_count,
+                                      (SELECT min(marker_value) FROM public.ai_tourism_auth_test_marker) AS marker"""
+                        ).fetchone()
+                        if (identity["db"] != self.server.database["dbname"] or identity["marker_count"] != 1
+                                or not __import__("hmac").compare_digest(identity["marker"] or "", marker)):
+                            result = {"ok": False}
+                        else:
+                            row = connection.execute(
+                                """SELECT i.revision, p.status, p.itinerary_revision,
+                                          p.trip_profile_version, p.activation_generation,
+                                          p.provider_profile_id::text, p.provider_revision_id::text,
+                                          jsonb_array_length(i.supplemental_stops) AS supplemental_count,
+                                          COALESCE((SELECT jsonb_agg(DISTINCT item->>'source_kind')
+                                            FROM jsonb_array_elements(i.supplemental_stops) item),'[]'::jsonb) AS source_kinds
+                                   FROM travel.itineraries i
+                                   JOIN travel.itinerary_gap_fill_proposals p ON p.itinerary_id=i.itinerary_id
+                                   WHERE i.itinerary_id=%s AND p.proposal_id=%s""",
+                                (itinerary_id, proposal_id),
+                            ).fetchone()
+                            result = {"ok": row is not None, **(dict(row) if row else {})}
             elif action == "owner_rag_call_counts":
                 if self.server.owner_rag_counter is None:
                     result = {
@@ -613,6 +656,9 @@ def main() -> None:
     geo_qa_mode = os.environ.get("RAHGARD_REAL_GEO_E2E", "") == "1"
     national_catalogue_mode = os.environ.get("RAHGARD_NATIONAL_CATALOGUE_E2E", "") == "1"
     real_chat_provider = os.environ.get("RAHGARD_REAL_CHAT_PROVIDER", "").strip().lower()
+    gap_fill_e2e = os.environ.get("RAHGARD_GAP_FILL_E2E") == "1"
+    if gap_fill_e2e and (real_chat_provider or os.environ.get("RAHGARD_MIXED_ITINERARY_E2E") != "1"):
+        raise RuntimeError("G2-B simulated gap-fill acceptance requires the isolated mixed-itinerary mode")
     if real_chat_provider not in {"", "lm_studio", "remote_vllm", "forced_outage"}:
         raise RuntimeError("E2E precondition failed: real Chat provider mode is invalid")
     if geo_qa_mode and (os.environ.get("RAHGARD_RUN_GEO_QA") != "1" or rag_enabled):
@@ -821,6 +867,89 @@ def main() -> None:
                 provisional_itinerary=provisional_itinerary,
             )
 
+    class SimulatedGapFillRuntime:
+        """Isolated provider contract for persistence/UI tests; never real inference."""
+
+        profile_id = "a9b3d334-04f0-4fc6-9cf9-098f65f5c032"
+        revision_id = "b7a7121a-0e61-44ef-8ac6-71c57d520032"
+
+        def __init__(self) -> None:
+            self.call_count = 0
+            self._seeded = False
+            self.failure_type = None
+            self.sqlstate = None
+
+        def _seed_route(self) -> None:
+            if self._seeded:
+                return
+            owner_password = os.environ.get("AUTH_TEST_DATABASE_OWNER_PASSWORD", "")
+            marker = os.environ.get("AUTH_TEST_DATABASE_MARKER", "")
+            if not owner_password or not marker:
+                raise RuntimeError("gap_fill_test_database_guard_missing")
+            with psycopg.connect(**{**database, "user": "ai_tourism_owner", "password": owner_password},
+                                 connect_timeout=2, row_factory=dict_row) as connection, connection.transaction():
+                identity = connection.execute(
+                    """SELECT current_database() AS db,
+                              (SELECT count(*) FROM public.ai_tourism_auth_test_marker) AS marker_count,
+                              (SELECT min(marker_value) FROM public.ai_tourism_auth_test_marker) AS marker,
+                              (SELECT user_id FROM identity.users ORDER BY created_at LIMIT 1) AS actor"""
+                ).fetchone()
+                if (identity["db"] != database["dbname"] or identity["marker_count"] != 1
+                        or not __import__("hmac").compare_digest(identity["marker"] or "", marker)
+                        or identity["actor"] is None):
+                    raise RuntimeError("gap_fill_test_database_identity_mismatch")
+                profile_id = __import__("uuid").UUID(self.profile_id)
+                revision_id = __import__("uuid").UUID(self.revision_id)
+                connection.execute(
+                    """INSERT INTO ai_provider.profiles(profile_id,name,provider_kind,created_by)
+                       VALUES(%s,'G2-B isolated simulated route','openai_compatible',%s)
+                       ON CONFLICT(profile_id) DO NOTHING""", (profile_id, identity["actor"]),
+                )
+                connection.execute(
+                    """INSERT INTO ai_provider.revisions(revision_id,profile_id,revision_no,config,created_by)
+                       VALUES(%s,%s,1,%s::jsonb,%s) ON CONFLICT(revision_id) DO NOTHING""",
+                    (revision_id, profile_id, json.dumps({
+                        "provider_kind": "openai_compatible", "base_url": "https://api.gapgpt.app/v1",
+                        "capabilities": {"chat": {"model_id": "isolated-simulated-gap-fill", "max_tokens": 2400}},
+                    }), identity["actor"]),
+                )
+                connection.execute(
+                    """INSERT INTO ai_provider.revision_validations(revision_id,outcome,details)
+                       VALUES(%s,'valid','{}'::jsonb) ON CONFLICT DO NOTHING""", (revision_id,),
+                )
+                connection.execute(
+                    """UPDATE ai_provider.active_routes SET revision_id=%s,generation=1
+                       WHERE capability='chat'""", (revision_id,),
+                )
+            self._seeded = True
+
+        async def invoke_active_attributed(self, request):
+            if not request.gap_fill_days or not request.gap_fill_context:
+                raise RuntimeError("gap_fill_request_contract_missing")
+            try:
+                self._seed_route()
+            except Exception as error:
+                self.failure_type = type(error).__name__
+                self.sqlstate = getattr(error, "sqlstate", None)
+                raise
+            self.call_count += 1
+            from app.modules.integrations.chat_adapter import GapFillCandidate, GapFillDaySuggestions
+
+            days = [GapFillDaySuggestions(day_number=day, alternatives=[
+                GapFillCandidate(name=f"Isolated AI suggestion {day} option A",
+                                 city_or_area=None, fit_explanation="Matches the stated interests in this test fixture.",
+                                 suggested_activity="Consider this unverified visit idea.",
+                                 approximate_visit_minutes=75),
+                GapFillCandidate(name=f"Isolated AI suggestion {day} option B",
+                                 city_or_area=None, fit_explanation="A second isolated test alternative.",
+                                 suggested_activity="Review before deciding.", approximate_visit_minutes=None),
+            ]) for day in request.gap_fill_days]
+            return ChatReply(reply="Isolated simulated gap-fill response for acceptance testing.",
+                             gap_fill_suggestions=days), {
+                "profile_id": __import__("uuid").UUID(self.profile_id),
+                "revision_id": __import__("uuid").UUID(self.revision_id), "generation": 1,
+            }
+
     class CountingChatGateway:
         """Count calls around the actual production gateway without retaining prompts or replies."""
 
@@ -876,6 +1005,14 @@ def main() -> None:
     else:
         chat_gateway = SimulatedChatGateway()
     app.dependency_overrides[get_chat_gateway] = lambda: chat_gateway
+    gap_fill_runtime = SimulatedGapFillRuntime() if gap_fill_e2e else None
+    if gap_fill_runtime is not None:
+        # This override is available only in the marker-checked disposable
+        # harness. Production dependencies still require effective managed Chat.
+        app.dependency_overrides[traveler_api.get_gap_fill_managed_route] = lambda: True
+        app.dependency_overrides[traveler_api.get_gap_fill_runtime_factory] = (
+            lambda: (lambda _settings: gap_fill_runtime)
+        )
     owner_rag_counter = None
     if rag_enabled:
         owner_rag_counter = CountingOwnerRetrievalPort(OwnerRagHttpAdapter(settings))
@@ -933,8 +1070,8 @@ def main() -> None:
         }
         actual_geo = {row["destination_key"]: row["coordinate_role"] for row in geo_rows}
         if published_count != 4 or actual_geo != expected_geo:
-            raise RuntimeError("E2E geo QA expects exactly four real canonical published map points")
-    elif published_count != 0 and not national_catalogue_mode and not real_chat_provider:
+            raise RuntimeError("fixture_geo_catalogue_expected_four_canonical_points")
+    elif published_count != 0 and not national_catalogue_mode and not geo_qa_mode and not real_chat_provider:
         raise RuntimeError("E2E historical fixture mode requires an empty production catalogue")
     # Pending content-pack geometry is borrowed only to exercise the coordinate
     # grouping path with synthetic destination identities. It is not canonical,
@@ -1034,6 +1171,7 @@ def main() -> None:
     control.adapter = adapter
     control.database = database
     control.chat_gateway = chat_gateway
+    control.gap_fill_runtime = gap_fill_runtime
     control.owner_rag_counter = owner_rag_counter
     control.itinerary_fixture_enabled = False
     control.itinerary_fixture_ids = [str(row["destination_id"]) for row in fixture_rows]

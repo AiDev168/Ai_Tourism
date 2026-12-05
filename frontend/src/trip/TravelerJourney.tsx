@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { AuthSession } from '../auth/authApi';
 import { formatNumber, type Locale } from '../i18n/messages';
-import { journeyMessages, localizeRecommendationCode } from '../i18n/journeyMessages';
+import { gapFillMessages, journeyMessages, localizeRecommendationCode } from '../i18n/journeyMessages';
 import { createTripRequirements, inclusiveEndDate, requirementsForPersistence, type TripRequirements } from './tripIntake';
 import { integrateTripFollowUp } from './followUpIntake';
 import { normalizeDestinationName, resolveDestinationNames, confirmDestinationCandidate, type DestinationResolution, type ProductionDestinationCandidate } from './destinationResolution';
@@ -20,6 +20,7 @@ import {
   type ItineraryRecord, type ItineraryStop, type SupplementalItineraryStop, type ProvisionalDay, type ProvisionalItinerary, type ProvisionalStop,
   type RecommendationResult, type RequirementConsentDecision,
   type RequirementFieldCode, type TripRecord,
+  type GapFillProposal,
 } from './travelerApi';
 
 const catalog = new ApiDestinationCatalogPort();
@@ -324,6 +325,7 @@ export type TravelerJourneyProps = {
 
 export function TravelerJourney({ locale, session, online, requirements, autoStartConversation = false, assistantConfigured = true, travelerTimezone = 'Asia/Tehran', suggestedOrigin = null, onManualDateOverride, onConversationVisibilityChange, onSessionExpired, onRestoreRequest, onStartNewDraft }: TravelerJourneyProps) {
   const copy = journeyMessages[locale];
+  const gapCopy = gapFillMessages[locale];
   const [conversations, setConversations] = useState<ConversationSummary[]>([]);
   const [activeConversation, setActiveConversation] = useState<ConversationRecord | null>(null);
   const [activeTrip, setActiveTrip] = useState<TripRecord | null>(null);
@@ -374,6 +376,9 @@ export function TravelerJourney({ locale, session, online, requirements, autoSta
   const [provisionalDirty, setProvisionalDirty] = useState(false);
   const [newProvisionalStop, setNewProvisionalStop] = useState('');
   const [itinerary, setItinerary] = useState<ItineraryRecord | null>(null);
+  const [gapFillProposal, setGapFillProposal] = useState<GapFillProposal | null>(null);
+  const [gapFillSelected, setGapFillSelected] = useState<Record<number, string>>({});
+  const [gapFillRejected, setGapFillRejected] = useState<string[]>([]);
   const [editableStops, setEditableStops] = useState<ItineraryStop[]>([]);
   const [editableSupplementalStops, setEditableSupplementalStops] = useState<Array<Omit<SupplementalItineraryStop, 'supplemental_stop_id'> & { supplemental_stop_id?: string }>>([]);
   const [newManualStop, setNewManualStop] = useState('');
@@ -957,7 +962,9 @@ export function TravelerJourney({ locale, session, online, requirements, autoSta
       if (trip.latest_itinerary_id) {
         const saved = await travelerApi.getItinerary(trip.latest_itinerary_id);
         setItinerary(saved); setEditableStops(saved.stops.slice()); setEditableSupplementalStops(saved.supplemental_stops ?? []); setDayCount(saved.day_count); setItineraryDirty(false);
-      } else { setItinerary(null); setEditableStops([]); setEditableSupplementalStops([]); setDayCount(tripDayCount(trip, parsed) ?? 1); setItineraryDirty(false); }
+        const pending = await travelerApi.getPendingGapFillProposal(saved.itinerary_id).catch(() => null);
+        setGapFillProposal(pending); setGapFillSelected({}); setGapFillRejected([]);
+      } else { setItinerary(null); setGapFillProposal(null); setGapFillSelected({}); setGapFillRejected([]); setEditableStops([]); setEditableSupplementalStops([]); setDayCount(tripDayCount(trip, parsed) ?? 1); setItineraryDirty(false); }
       setDirty(false);
     } catch (value) { applyFailure(value); }
     finally { setBusy(false); }
@@ -1425,7 +1432,61 @@ export function TravelerJourney({ locale, session, online, requirements, autoSta
           notes_by_locale: stop.notes_by_locale,
         })),
       });
-      setItinerary(saved); setEditableStops(saved.stops.slice()); setEditableSupplementalStops(saved.supplemental_stops ?? []); setItineraryDirty(false); setStatus(copy.itinerarySaved);
+      setItinerary(saved); setEditableStops(saved.stops.slice()); setEditableSupplementalStops(saved.supplemental_stops ?? []); setItineraryDirty(false); setGapFillProposal(null); setGapFillSelected({}); setStatus(copy.itinerarySaved);
+    } catch (value) { applyFailure(value); }
+    finally { setBusy(false); }
+  };
+
+  const requestGapFill = async () => {
+    if (!session || !itinerary || !activeTrip || !confirmed || itineraryDirty || !online) return;
+    setBusy(true); setError(''); setStatus('');
+    try {
+      const proposal = await travelerApi.createGapFillProposal(csrf, itinerary.itinerary_id);
+      setGapFillProposal(proposal); setGapFillSelected({}); setGapFillRejected([]);
+      setStatus(gapCopy.pending);
+    } catch (value) { applyFailure(value); }
+    finally { setBusy(false); }
+  };
+
+  const rejectGapCandidate = (day: number, candidateId: string) => {
+    setGapFillRejected(items => items.includes(candidateId) ? items : [...items, candidateId]);
+    setGapFillSelected(current => current[day] === candidateId ? Object.fromEntries(
+      Object.entries(current).filter(([key]) => Number(key) !== day)) : current);
+  };
+
+  const leaveGapDayUnplanned = (day: number) => {
+    setGapFillSelected(current => Object.fromEntries(Object.entries(current).filter(([key]) => Number(key) !== day)));
+  };
+
+  const acceptGapFill = async () => {
+    if (!session || !itinerary || !gapFillProposal || !activeTrip || !online) return;
+    const candidateIds = Object.entries(gapFillSelected)
+      .filter(([, id]) => id && !gapFillRejected.includes(id)).map(([, id]) => id);
+    if (!candidateIds.length) { setError(gapCopy.leaveUnplanned); return; }
+    setBusy(true); setError(''); setStatus('');
+    try {
+      const saved = await travelerApi.acceptGapFillProposal(csrf, itinerary.itinerary_id,
+        gapFillProposal.proposal_id, {
+          candidate_ids: candidateIds,
+          rejected_candidate_ids: gapFillRejected,
+          expected_itinerary_revision: gapFillProposal.itinerary_revision,
+          expected_trip_profile_version: gapFillProposal.trip_profile_version,
+        });
+      setItinerary(saved); setEditableStops(saved.stops.slice());
+      setEditableSupplementalStops(saved.supplemental_stops ?? []);
+      setDayCount(saved.day_count); setItineraryDirty(false); setGapFillProposal(null);
+      setGapFillSelected({}); setGapFillRejected([]); setStatus(copy.itinerarySaved);
+      setActiveTrip(await travelerApi.getTrip(activeTrip.trip_id));
+    } catch (value) { applyFailure(value); }
+    finally { setBusy(false); }
+  };
+
+  const discardGapFill = async () => {
+    if (!session || !itinerary || !gapFillProposal || !online) return;
+    setBusy(true); setError('');
+    try {
+      await travelerApi.discardGapFillProposal(csrf, itinerary.itinerary_id, gapFillProposal.proposal_id);
+      setGapFillProposal(null); setGapFillSelected({}); setGapFillRejected([]);
     } catch (value) { applyFailure(value); }
     finally { setBusy(false); }
   };
@@ -2091,6 +2152,46 @@ export function TravelerJourney({ locale, session, online, requirements, autoSta
         </p>
         <p>{copy.itineraryCoverageNote}</p>
         {(itinerary.warning_codes ?? []).map(code => <p className="itinerary-warning" role="note" key={code}>{copy.itineraryWarnings[code as keyof typeof copy.itineraryWarnings] ?? copy.itinerarySuggestionWarning}</p>)}
+        {itinerary.status === 'partial' && recommendations?.status === 'available'
+          && recommendations.trip_version === activeTrip?.version && !itineraryDirty && (
+          <section className="gap-fill-review" aria-labelledby="gap-fill-title">
+            <p>{gapCopy.disclosure}</p>
+            {!gapFillProposal && <button type="button" className="primary"
+              onClick={() => void requestGapFill()} disabled={busy || !online || !confirmed}>
+              {gapCopy.action}
+            </button>}
+            {gapFillProposal && <div className="gap-fill-proposal">
+              <h4 id="gap-fill-title">{gapCopy.pending}</h4>
+              {gapFillProposal.days.map(day => <section key={day.day_number} className="gap-fill-day">
+                <h5>{copy.day} {formatNumber(locale, day.day_number)}</h5>
+                {!day.alternatives.length && <p className="unplanned-day">{copy.unplannedDay}</p>}
+                {day.alternatives.map(candidate => <article key={candidate.candidate_id} className="gap-fill-candidate">
+                  {gapFillRejected.includes(candidate.candidate_id) ? <p>{gapCopy.reject}</p> : <>
+                    <h6 dir="auto">{candidate.name}</h6>
+                    <p className="destination-provenance">{copy.provenanceModelStop}</p>
+                    {candidate.city_or_area && <p dir="auto">{candidate.city_or_area}</p>}
+                    <p>{candidate.fit_explanation}</p><p>{candidate.suggested_activity}</p>
+                    {candidate.approximate_visit_minutes != null
+                      && <p>{gapCopy.duration}: {formatNumber(locale, candidate.approximate_visit_minutes)}</p>}
+                    <label><input type="radio" name={`gap-fill-day-${day.day_number}`}
+                      checked={gapFillSelected[day.day_number] === candidate.candidate_id}
+                      onChange={() => setGapFillSelected(current => ({ ...current, [day.day_number]: candidate.candidate_id }))} />
+                      {gapCopy.accept}</label>
+                    <button type="button" onClick={() => rejectGapCandidate(day.day_number, candidate.candidate_id)}>
+                      {gapCopy.reject}
+                    </button>
+                  </>}
+                </article>)}
+                <button type="button" onClick={() => leaveGapDayUnplanned(day.day_number)}>{gapCopy.leaveUnplanned}</button>
+              </section>)}
+              <div className="gap-fill-actions">
+                <button type="button" className="primary" disabled={busy || !Object.values(gapFillSelected).some(Boolean)}
+                  onClick={() => void acceptGapFill()}>{gapCopy.accept}</button>
+                <button type="button" disabled={busy} onClick={() => void discardGapFill()}>{gapCopy.discard}</button>
+              </div>
+            </div>}
+          </section>
+        )}
         <div className="saved-itinerary-days">
           {dayNumbers.map(day => {
             const dayStops = editableStops.filter(stop => stop.day_number === day).sort((a, b) => a.stop_order - b.stop_order);
@@ -2146,7 +2247,9 @@ export function TravelerJourney({ locale, session, online, requirements, autoSta
                     <label htmlFor={`manual-stop-name-${fieldKey}`}>{copy.manualStopName}</label>
                     <input id={`manual-stop-name-${fieldKey}`} dir="auto" maxLength={200} value={stop.name}
                       onChange={event => { setEditableSupplementalStops(stops => stops.map(item => item === stop ? { ...item, name: event.target.value } : item)); setItineraryDirty(true); }} />
-                    <p className="destination-provenance" role="note">{copy.provenanceTravelerStop}</p>
+                    <p className="destination-provenance" role="note">{stop.source_kind === 'ai_model_unverified' ? copy.provenanceModelStop : copy.provenanceTravelerStop}</p>
+                    {stop.source_kind === 'ai_model_unverified' && stop.fit_explanation && <p>{stop.fit_explanation}</p>}
+                    {stop.source_kind === 'ai_model_unverified' && stop.suggested_activity && <p>{stop.suggested_activity}</p>}
                     <label htmlFor={`manual-stop-day-${fieldKey}`}>{copy.dayCount}</label>
                     <select id={`manual-stop-day-${fieldKey}`} value={stop.day_number} onChange={event => {
                       const targetDay = Number(event.target.value);

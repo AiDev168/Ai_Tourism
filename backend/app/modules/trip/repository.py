@@ -2,7 +2,7 @@
 
 import json
 import re
-from datetime import date
+from datetime import UTC, date, datetime
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from decimal import Decimal, InvalidOperation
@@ -1063,8 +1063,11 @@ class TravelerRepository:
         stops: list[dict[str, Any]],
         supplemental_stops: list[dict[str, Any]] | None = None,
         new_source_snapshots: dict[str, dict[str, Any]] | None = None,
+        actor_id: UUID | None = None,
     ) -> None:
         with self.connection() as conn, conn.transaction():
+            if actor_id is not None:
+                conn.execute("SELECT set_config('app.actor_id',%s,true)", (str(actor_id),))
             row = conn.execute(
                 """SELECT i.trip_id,i.revision,i.day_count,i.supplemental_stops,t.user_id
                    FROM travel.itineraries i JOIN travel.trips t USING(trip_id)
@@ -1140,17 +1143,23 @@ class TravelerRepository:
                 previous = existing_ids.get(stop_id)
                 if item.get("supplemental_stop_id") and previous is None:
                     raise TravelerInvalidState
+                same_identity = previous is not None and previous.get("name") == item["name"]
                 normalized_item = {
                     "supplemental_stop_id": stop_id,
                     "name": item["name"],
                     "day_number": item["day_number"],
                     "stop_order": item["stop_order"],
-                    "source_kind": "traveler_entered",
+                    "source_kind": (previous.get("source_kind", "traveler_entered")
+                                     if same_identity else "traveler_entered"),
                     "verification_status": "unverified",
                     "notes_by_locale": item.get("notes_by_locale", {}),
                 }
-                if previous and isinstance(previous.get("created_at"), str):
-                    normalized_item["created_at"] = previous["created_at"]
+                if same_identity and previous:
+                    for metadata_key in ("created_at", "city_or_area", "fit_explanation",
+                                         "suggested_activity", "approximate_visit_minutes",
+                                         "generation_proposal_id"):
+                        if metadata_key in previous:
+                            normalized_item[metadata_key] = previous[metadata_key]
                 normalized_supplemental.append(normalized_item)
             conn.execute(
                 """UPDATE travel.itineraries SET title_by_locale=%s,title=%s,supplemental_stops=%s,revision=revision+1,
@@ -1158,6 +1167,217 @@ class TravelerRepository:
                 (Jsonb(title_by_locale), next(iter(title_by_locale.values()), "Trip plan"),
                  Jsonb(normalized_supplemental), itinerary_id, expected_revision),
             )
+            if actor_id is not None:
+                conn.execute(
+                    """UPDATE travel.itinerary_gap_fill_proposals SET status='discarded'
+                       WHERE user_id=%s AND itinerary_id=%s AND status='pending'""",
+                    (actor_id,itinerary_id),
+                )
+
+    def create_gap_fill_proposal(
+        self, *, user_id: UUID, trip_id: UUID, itinerary_id: UUID,
+        itinerary_revision: int, trip_profile_version: int,
+        recommendation_request_id: UUID, catalogue_fingerprint: str,
+        provider_profile_id: UUID, provider_revision_id: UUID,
+        activation_generation: int, candidates: list[dict[str, Any]],
+        attempt_id: UUID,
+    ) -> dict[str, Any]:
+        with self.connection() as conn, conn.transaction():
+            conn.execute("SELECT set_config('app.actor_id',%s,true)", (str(user_id),))
+            row = conn.execute(
+                """SELECT i.revision,i.trip_id,t.version FROM travel.itineraries i
+                   JOIN travel.trips t USING(trip_id) WHERE i.itinerary_id=%s AND t.trip_id=%s
+                     AND t.user_id=%s FOR UPDATE OF i,t""",
+                (itinerary_id, trip_id, user_id),
+            ).fetchone()
+            if not row:
+                raise TravelerNotFound
+            if row["revision"] != itinerary_revision or row["version"] != trip_profile_version:
+                raise TravelerConflict
+            conn.execute(
+                """UPDATE travel.itinerary_gap_fill_proposals SET status='discarded'
+                   WHERE user_id=%s AND itinerary_id=%s AND status='pending'""",
+                (user_id, itinerary_id),
+            )
+            proposal = conn.execute(
+                """INSERT INTO travel.itinerary_gap_fill_proposals(
+                     user_id,trip_id,itinerary_id,itinerary_revision,trip_profile_version,
+                     recommendation_request_id,catalogue_fingerprint,provider_profile_id,
+                     provider_revision_id,activation_generation,candidates,expires_at)
+                   VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb,clock_timestamp()+interval '30 minutes')
+                   RETURNING proposal_id,generated_at,expires_at,status""",
+                (user_id,trip_id,itinerary_id,itinerary_revision,trip_profile_version,
+                 recommendation_request_id,catalogue_fingerprint,provider_profile_id,
+                 provider_revision_id,activation_generation,Jsonb(candidates)),
+            ).fetchone()
+            conn.execute(
+                """UPDATE travel.itinerary_gap_fill_attempts SET outcome='completed'
+                   WHERE attempt_id=%s AND user_id=%s AND itinerary_id=%s AND outcome='pending'""",
+                (attempt_id,user_id,itinerary_id),
+            )
+            return proposal
+
+    def reserve_gap_fill_attempt(self, *, user_id: UUID, itinerary_id: UUID) -> UUID | None:
+        with self.connection() as conn, conn.transaction():
+            conn.execute("SELECT set_config('app.actor_id',%s,true)", (str(user_id),))
+            # Serialize quota reservations per traveler. Without this lock,
+            # concurrent requests could all observe the same under-limit count.
+            conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", (str(user_id),))
+            counts = conn.execute(
+                """SELECT count(*) FILTER(WHERE attempted_at>=clock_timestamp()-interval '1 hour') AS hourly,
+                          count(*) FILTER(WHERE attempted_at>=clock_timestamp()-interval '24 hours') AS daily
+                   FROM travel.itinerary_gap_fill_attempts WHERE user_id=%s""", (user_id,),
+            ).fetchone()
+            if counts["hourly"] >= 4 or counts["daily"] >= 8:
+                return None
+            conn.execute("""DELETE FROM travel.itinerary_gap_fill_attempts WHERE user_id=%s
+                          AND attempted_at<clock_timestamp()-interval '90 days'""", (user_id,))
+            row = conn.execute(
+                """INSERT INTO travel.itinerary_gap_fill_attempts(user_id,itinerary_id)
+                   VALUES(%s,%s) RETURNING attempt_id""", (user_id,itinerary_id),
+            ).fetchone()
+            return row["attempt_id"]
+
+    def finish_gap_fill_attempt(self, *, user_id: UUID, attempt_id: UUID, outcome: str) -> None:
+        if outcome not in {"completed","failed"}:
+            raise ValueError("unsupported gap-fill attempt outcome")
+        with self.connection() as conn, conn.transaction():
+            conn.execute("SELECT set_config('app.actor_id',%s,true)", (str(user_id),))
+            conn.execute("""UPDATE travel.itinerary_gap_fill_attempts SET outcome=%s
+                         WHERE attempt_id=%s AND user_id=%s AND outcome='pending'""",
+                         (outcome,attempt_id,user_id))
+
+    def gap_fill_proposal(self, *, user_id: UUID, proposal_id: UUID) -> dict[str, Any] | None:
+        with self.connection() as conn:
+            conn.execute("SELECT set_config('app.actor_id',%s,true)", (str(user_id),))
+            return conn.execute(
+                """SELECT * FROM travel.itinerary_gap_fill_proposals
+                   WHERE proposal_id=%s AND user_id=%s""", (proposal_id,user_id),
+            ).fetchone()
+
+    def pending_gap_fill_proposal(self, *, user_id: UUID, itinerary_id: UUID) -> dict[str, Any] | None:
+        with self.connection() as conn:
+            conn.execute("SELECT set_config('app.actor_id',%s,true)", (str(user_id),))
+            return conn.execute(
+                """SELECT * FROM travel.itinerary_gap_fill_proposals
+                   WHERE user_id=%s AND itinerary_id=%s AND status='pending'
+                     AND expires_at>clock_timestamp()
+                   ORDER BY generated_at DESC LIMIT 1""", (user_id,itinerary_id),
+            ).fetchone()
+
+    def discard_gap_fill_proposal(self, *, user_id: UUID, proposal_id: UUID) -> bool:
+        with self.connection() as conn, conn.transaction():
+            conn.execute("SELECT set_config('app.actor_id',%s,true)", (str(user_id),))
+            row = conn.execute(
+                """UPDATE travel.itinerary_gap_fill_proposals SET status='discarded'
+                   WHERE proposal_id=%s AND user_id=%s AND status='pending'
+                     AND expires_at>clock_timestamp() RETURNING proposal_id""",
+                (proposal_id,user_id),
+            ).fetchone()
+            return row is not None
+
+    def accept_gap_fill_proposal(
+        self, *, user_id: UUID, proposal_id: UUID, candidate_ids: list[UUID],
+        rejected_candidate_ids: list[UUID],
+        expected_itinerary_revision: int, expected_trip_profile_version: int,
+        current_recommendation_request_id: UUID, current_catalogue_fingerprint: str,
+    ) -> UUID:
+        if (not candidate_ids or len(candidate_ids) > 15 or len(set(candidate_ids)) != len(candidate_ids)
+                or len(set(rejected_candidate_ids)) != len(rejected_candidate_ids)
+                or set(candidate_ids).intersection(rejected_candidate_ids)):
+            raise TravelerInvalidState
+        with self.connection() as conn, conn.transaction():
+            conn.execute("SELECT set_config('app.actor_id',%s,true)", (str(user_id),))
+            proposal = conn.execute(
+                """SELECT * FROM travel.itinerary_gap_fill_proposals
+                   WHERE proposal_id=%s AND user_id=%s FOR UPDATE""", (proposal_id,user_id),
+            ).fetchone()
+            if not proposal:
+                raise TravelerNotFound
+            if proposal["status"] != "pending" or proposal["expires_at"] <= datetime.now(UTC):
+                if proposal["status"] == "pending":
+                    conn.execute("UPDATE travel.itinerary_gap_fill_proposals SET status='expired' WHERE proposal_id=%s",
+                                 (proposal_id,))
+                raise TravelerConflict
+            if (proposal["recommendation_request_id"] != current_recommendation_request_id
+                    or proposal["catalogue_fingerprint"] != current_catalogue_fingerprint
+                    or proposal["itinerary_revision"] != expected_itinerary_revision
+                    or proposal["trip_profile_version"] != expected_trip_profile_version):
+                raise TravelerConflict
+            row = conn.execute(
+                """SELECT i.trip_id,i.revision,i.day_count,i.supplemental_stops,
+                          t.version,t.user_id
+                   FROM travel.itineraries i JOIN travel.trips t USING(trip_id)
+                   WHERE i.itinerary_id=%s AND t.user_id=%s FOR UPDATE OF i,t""",
+                (proposal["itinerary_id"],user_id),
+            ).fetchone()
+            if not row or row["revision"] != expected_itinerary_revision or row["version"] != expected_trip_profile_version:
+                raise TravelerConflict
+            latest = conn.execute(
+                """SELECT recommendation_request_id FROM recommendation.recommendation_requests
+                   WHERE trip_id=%s AND request_status='completed'
+                   ORDER BY created_at DESC,recommendation_request_id DESC LIMIT 1""",
+                (row["trip_id"],),
+            ).fetchone()
+            if not latest or latest["recommendation_request_id"] != current_recommendation_request_id:
+                raise TravelerConflict
+            if conn.execute(
+                """SELECT EXISTS(SELECT 1 FROM travel.itinerary_stops s
+                     WHERE s.itinerary_id=%s AND NOT s.is_synthetic
+                       AND NOT EXISTS(SELECT 1 FROM knowledge.production_destinations d WHERE d.destination_id=s.destination_id))""",
+                (proposal["itinerary_id"],),
+            ).fetchone()["exists"]:
+                raise TravelerConflict
+            all_candidates = [item for day in (proposal["candidates"] or [])
+                              for item in day.get("alternatives", [])]
+            by_id = {UUID(str(item["candidate_id"])): item for item in all_candidates}
+            selected = [by_id.get(candidate_id) for candidate_id in candidate_ids]
+            rejected = set(rejected_candidate_ids)
+            if any(item is None for item in selected) or not rejected.issubset(by_id):
+                raise TravelerInvalidState
+            selected_days = [item["day_number"] for item in selected]
+            if len(set(selected_days)) != len(selected_days):
+                raise TravelerInvalidState
+            supplemental = list(row["supplemental_stops"] or [])
+            occupied_days = {item["day_number"] for item in supplemental}
+            occupied_days.update(item["day_number"] for item in conn.execute(
+                "SELECT day_number FROM travel.itinerary_stops WHERE itinerary_id=%s AND NOT is_synthetic",
+                (proposal["itinerary_id"],),
+            ).fetchall())
+            if any(item["day_number"] in occupied_days for item in selected):
+                raise TravelerConflict
+            if any(item["day_number"] not in [day.get("day_number") for day in proposal["candidates"]]
+                   for item in selected):
+                raise TravelerInvalidState
+            existing_names = {" ".join(str(item.get("name","")).casefold().split()) for item in supplemental}
+            for item in selected:
+                name = str(item["name"]).strip()
+                normalized = " ".join(name.casefold().split())
+                if normalized in existing_names:
+                    raise TravelerInvalidState
+                existing_names.add(normalized)
+                supplemental.append({
+                    "supplemental_stop_id": str(uuid4()), "name": name,
+                    "day_number": item["day_number"], "stop_order": 1,
+                    "source_kind": "ai_model_unverified", "verification_status": "unverified",
+                    "notes_by_locale": {}, "city_or_area": item.get("city_or_area"),
+                    "fit_explanation": item["fit_explanation"],
+                    "suggested_activity": item["suggested_activity"],
+                    "approximate_visit_minutes": item.get("approximate_visit_minutes"),
+                    "generation_proposal_id": str(proposal_id),
+                })
+            conn.execute(
+                """UPDATE travel.itineraries SET supplemental_stops=%s,revision=revision+1,
+                       itinerary_status='edited',updated_at=clock_timestamp()
+                   WHERE itinerary_id=%s AND revision=%s""",
+                (Jsonb(supplemental),proposal["itinerary_id"],expected_itinerary_revision),
+            )
+            conn.execute(
+                """UPDATE travel.itinerary_gap_fill_proposals
+                   SET status='accepted',accepted_at=clock_timestamp(),rejected_candidate_ids=%s
+                   WHERE proposal_id=%s AND status='pending'""", (rejected_candidate_ids,proposal_id),
+            )
+            return proposal["itinerary_id"]
 
 
 _EXPLANATIONS: dict[str, dict[str, str]] = {

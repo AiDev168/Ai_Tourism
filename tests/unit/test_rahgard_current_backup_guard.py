@@ -17,7 +17,7 @@ sys.path.insert(0, str(ROOT / "scripts/ops"))
 
 from check_rahgard_v2_ledger import (  # noqa: E402
     CURRENT_TARGET_NUMBERS, check_current_0028_snapshot, check_current_0030_snapshot,
-    check_current_snapshot, current_migration_blobs,
+    check_current_0031_snapshot, check_current_snapshot, current_0030_migration_blobs, current_migration_blobs,
 )
 from capture_rahgard_0023_backup import MAX_ENCRYPTED_BYTES, REMOTE, _private_paths  # noqa: E402
 from rehearse_rahgard_v2_migrations import (  # noqa: E402
@@ -132,6 +132,39 @@ def test_current_0030_snapshot_rejects_any_row_checksum_or_runtime_drift():
     manifest["vps"]["database"]["migration_ledger"][5]["sha256"] = "0" * 64
     with pytest.raises(ValueError, match="checksum differs"):
         check_current_0030_snapshot(manifest, _source_sha())
+
+
+def _manifest_0031() -> dict:
+    manifest = _manifest_0030()
+    sha = _source_sha()
+    blobs = current_0030_migration_blobs(sha)
+    migration_id, source = blobs[31]
+    manifest["vps"]["database"]["migration_ledger"].append(
+        {"migration_id": migration_id, "sha256": hashlib.sha256(source).hexdigest()}
+    )
+    manifest["vps"]["release_commit"] = sha
+    manifest["vps"]["api_image"] = f"rahgard-api:{sha}"
+    manifest["vps"]["web_image"] = f"rahgard-web:{sha}"
+    return manifest
+
+
+def test_current_0031_snapshot_accepts_exact_30_row_ledger_and_only_0032_pending():
+    report = check_current_0031_snapshot(_manifest_0031(), _source_sha())
+    assert report["verified_base_entries"] == 30
+    assert report["pending"][0]["id"] == "0032_ai_gap_fill_proposals"
+    migration = (ROOT / "engineering/pilot/sql/032_ai_gap_fill_proposals.sql").read_bytes()
+    assert report["pending"][0]["sha256"] == hashlib.sha256(migration).hexdigest()
+
+
+def test_current_0031_snapshot_rejects_checksum_or_runtime_drift():
+    manifest = _manifest_0031()
+    manifest["vps"]["database"]["migration_ledger"][-1]["sha256"] = "0" * 64
+    with pytest.raises(ValueError, match="checksum differs"):
+        check_current_0031_snapshot(manifest, _source_sha())
+    manifest = _manifest_0031()
+    manifest["vps"]["api_image"] = "rahgard-api:" + "f" * 40
+    with pytest.raises(ValueError, match="runtime image pair"):
+        check_current_0031_snapshot(manifest, _source_sha())
     manifest = _manifest_0030()
     manifest["vps"]["web_image"] = "rahgard-web:" + "f" * 40
     with pytest.raises(ValueError, match="runtime image pair"):
@@ -158,6 +191,23 @@ def test_0031_guard_accepts_unix_socket_but_rejects_isolated_rehearsal_port():
     # inet_server_port() is NULL for the production container's local Unix socket;
     # COALESCE permits that verified connection while retaining the isolated-port guard.
     assert "COALESCE(inet_server_port(), 0) <> 55433" in normalized
+
+
+def test_0032_live_baseline_and_rehearsal_are_pinned_to_exact_0031_to_0032_transition():
+    rehearsal = (ROOT / "scripts/ops/rehearse_rahgard_v2_migrations.py").read_text(encoding="utf-8")
+    executor = (ROOT / "deploy/staging/upgrade-032-ai-gap-fill-proposals.sh").read_text(encoding="utf-8")
+    sql = (ROOT / "engineering/pilot/sql/032_ai_gap_fill_proposals.sql").read_bytes()
+    assert hashlib.sha256(sql).hexdigest() == "9fa71c145d4bfb6ed26609b8b9f4629e9413f667546a74a8328c983025d74bb7"
+    assert "current_0031 = migration_rows[-1][\"migration_id\"] == \"0031_mixed_itinerary_provenance\"" in rehearsal
+    assert "target_numbers = (32,)" in rehearsal
+    assert '"before_ledger": [f\'{row["migration_id"]}|{row["sha256"]}\' for row in migration_rows]' in rehearsal
+    assert "EXACT_BACKUP_RESTORED_AND_0032_REHEARSED" in executor
+    assert "Backup HMAC verification failed" in executor
+    assert "ALREADY_APPLIED" in executor and "no_ddl=true" in executor
+    assert "0032 differs from the owner-pinned SQL checksum" in executor
+    assert "no_restart=true" in executor and "provider_route_unchanged=true" in executor
+    assert "docker compose down -v" not in executor.lower()
+    assert "drop database" not in executor.lower()
 
 
 def test_backup_stream_is_bound_to_exact_topology_and_read_only_snapshot():

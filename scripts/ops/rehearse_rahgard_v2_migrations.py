@@ -17,8 +17,8 @@ from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 from check_rahgard_v2_ledger import (
     BASE_NUMBERS, CURRENT_BASE_NUMBERS, CURRENT_TARGET_NUMBERS,
     check, check_current_0028_snapshot, check_current_0029_snapshot, check_current_snapshot,
-    current_0029_migration_blobs, current_0030_migration_blobs, current_migration_blobs, migration_blobs,
-    check_current_0030_snapshot,
+    current_0029_migration_blobs, current_0030_migration_blobs, current_0031_migration_blobs,
+    current_migration_blobs, migration_blobs, check_current_0030_snapshot, check_current_0031_snapshot,
 )
 
 PG_IMAGE = "sha256:a30c041297b2306a8bb79cc6ed737f16bfca3078a3024324bb8115b302e83535"
@@ -372,6 +372,7 @@ def rehearse(args: argparse.Namespace) -> dict:
     current_0028 = migration_rows[-1]["migration_id"] == "0028_server_ai_provider_actor_context"
     current_0029 = migration_rows[-1]["migration_id"] == "0029_server_operator_owner_bootstrap"
     current_0030 = migration_rows[-1]["migration_id"] == "0030_server_operator_provider_admin_grant"
+    current_0031 = migration_rows[-1]["migration_id"] == "0031_mixed_itinerary_provenance"
     if current_0023:
         expected = check_current_snapshot(manifest, args.source_sha)
         base_numbers = CURRENT_BASE_NUMBERS
@@ -392,6 +393,11 @@ def rehearse(args: argparse.Namespace) -> dict:
         base_numbers = (*CURRENT_BASE_NUMBERS, *range(24, 31))
         target_numbers = (31,)
         blobs = current_0030_migration_blobs(args.source_sha)
+    elif current_0031:
+        expected = check_current_0031_snapshot(manifest, args.source_sha)
+        base_numbers = (*CURRENT_BASE_NUMBERS, *range(24, 32))
+        target_numbers = (32,)
+        blobs = current_0031_migration_blobs(args.source_sha)
     else:
         expected = check(manifest, args.source_sha)
         base_numbers = BASE_NUMBERS
@@ -475,6 +481,7 @@ def rehearse(args: argparse.Namespace) -> dict:
             "RAHGARD_PILOT_MIGRATION_0029_SHA256": recorded_hashes["0029_server_operator_owner_bootstrap"],
             "RAHGARD_PILOT_MIGRATION_0030_SHA256": recorded_hashes.get("0030_server_operator_provider_admin_grant", ""),
             "RAHGARD_PILOT_MIGRATION_0031_SHA256": recorded_hashes.get("0031_mixed_itinerary_provenance", ""),
+            "RAHGARD_PILOT_MIGRATION_0032_SHA256": recorded_hashes.get("0032_ai_gap_fill_proposals", ""),
         }
         elapsed = {}
         for position, number in enumerate(target_numbers):
@@ -725,6 +732,29 @@ def rehearse(args: argparse.Namespace) -> dict:
                        WHERE tgrelid='travel.itineraries'::regclass
                          AND tgname='trg_mixed_itinerary_stop_positions')
             """) == "t", "0031 mixed itinerary schema, trigger or execute privilege boundary failed")
+        if current_0031:
+            require(sql(container, """
+                SELECT (SELECT count(*)=31 FROM system.schema_migrations)
+                  AND (SELECT max(migration_id)='0032_ai_gap_fill_proposals' FROM system.schema_migrations)
+                  AND (SELECT count(*)=0 FROM travel.itinerary_gap_fill_proposals)
+                  AND (SELECT count(*)=0 FROM travel.itinerary_gap_fill_attempts)
+                  AND (SELECT relrowsecurity AND relforcerowsecurity FROM pg_class
+                       WHERE oid='travel.itinerary_gap_fill_proposals'::regclass)
+                  AND (SELECT relrowsecurity AND relforcerowsecurity FROM pg_class
+                       WHERE oid='travel.itinerary_gap_fill_attempts'::regclass)
+                  AND has_table_privilege('ai_tourism_app','travel.itinerary_gap_fill_proposals','SELECT')
+                  AND NOT EXISTS (SELECT 1 FROM pg_class c,
+                        LATERAL aclexplode(COALESCE(c.relacl,acldefault('r',c.relowner))) a
+                       WHERE c.oid='travel.itinerary_gap_fill_proposals'::regclass
+                         AND a.grantee=0 AND a.privilege_type='SELECT')
+                  AND has_function_privilege('ai_tourism_app',
+                       'travel.valid_supplemental_itinerary_stops(jsonb,integer)','EXECUTE')
+                  AND (SELECT count(*)=4 FROM pg_policy WHERE polrelid IN
+                       ('travel.itinerary_gap_fill_proposals'::regclass,
+                        'travel.itinerary_gap_fill_attempts'::regclass))
+                  AND (SELECT pg_get_functiondef('partner.capture_trip_request_revision(uuid,text,uuid)'::regprocedure)
+                       LIKE '%stop->>''source_kind''%')
+            """) == "t", "0032 gap-fill RLS, ownership, empty proposal state or company provenance check failed")
         api_checks = {}
         for image in args.runtime_image:
             api_checks[image] = check_api(container, image, label, before["knowledge.production_destinations"])
@@ -744,10 +774,13 @@ def rehearse(args: argparse.Namespace) -> dict:
             "migration_0031_rehearsal": "passed" if current_0030 else None,
             "migration_sql_source_sha": args.source_sha, "postgresql_image_id": PG_IMAGE,
             "before_migration_count": len(base_numbers), "after_migration_count": len(base),
+            "before_ledger": [f'{row["migration_id"]}|{row["sha256"]}' for row in migration_rows],
             "after_ledger": base,
             "migration_0029_sha256": base[-1].split("|", 1)[1] if current_0028 else None,
             "migration_0030_sha256": base[-1].split("|", 1)[1] if current_0029 else None,
             "migration_0031_sha256": base[-1].split("|", 1)[1] if current_0030 else None,
+            "migration_0032_rehearsal": "passed" if current_0031 else None,
+            "migration_0032_sha256": base[-1].split("|", 1)[1] if current_0031 else None,
             "migration_seconds": elapsed,
             "counts_before": before, "counts_after": after, "new_share_response_rows": 0,
             "interrupted_0024_transaction": "rolled back; baseline ledger, data counts and review constraint unchanged",
@@ -755,6 +788,7 @@ def rehearse(args: argparse.Namespace) -> dict:
             "catalog_security_comparison": catalog_changes,
             "rls_and_app_grants": "passed", "isolation": "network none, no published ports, tmpfs data",
             "rehearsal_scope": "actual-0023-ledger" if current_0023 else
+                "actual-0031-ledger" if current_0031 else
                 "actual-0030-ledger" if current_0030 else
                 "actual-0029-ledger" if current_0029 else
                 "actual-0028-ledger" if current_0028 else "historical-0021-ledger",

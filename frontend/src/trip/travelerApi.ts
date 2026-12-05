@@ -259,8 +259,25 @@ export type SupplementalItineraryStop = {
   day_number: number;
   stop_order: number;
   notes_by_locale: Partial<Record<Locale, string>>;
-  source_kind: 'traveler_entered';
+  source_kind: 'traveler_entered' | 'ai_model_unverified';
   verification_status: 'unverified';
+  city_or_area?: string | null;
+  fit_explanation?: string | null;
+  suggested_activity?: string | null;
+  approximate_visit_minutes?: number | null;
+  generation_proposal_id?: string | null;
+};
+
+export type GapFillCandidate = Omit<SupplementalItineraryStop,
+  'supplemental_stop_id' | 'name' | 'day_number' | 'stop_order' | 'notes_by_locale'> & {
+  candidate_id: string; name: string; day_number: number;
+  fit_explanation: string; suggested_activity: string;
+};
+export type GapFillProposal = {
+  proposal_id: string; itinerary_id: string; itinerary_revision: number;
+  trip_profile_version: number; recommendation_request_id: string;
+  generated_at: string; expires_at: string; status: 'pending'|'accepted'|'discarded'|'expired';
+  days: Array<{ day_number: number; alternatives: GapFillCandidate[] }>;
 };
 
 export type ItineraryRecord = {
@@ -476,5 +493,16 @@ export const travelerApi = {
     stops: Array<{ recommendation_id: string; day_number: number; stop_order: number; notes_by_locale: Partial<Record<Locale, string>> }>;
     supplemental_stops?: Array<{ supplemental_stop_id?: string; name: string; day_number: number; stop_order: number; notes_by_locale: Partial<Record<Locale, string>> }>;
   }) => request<ItineraryRecord>(`/itineraries/${encodeURIComponent(itineraryId)}`, csrf, json('PUT', body)),
+  getPendingGapFillProposal: (itineraryId: string) => request<GapFillProposal | null>(
+    `/itineraries/${encodeURIComponent(itineraryId)}/gap-fill-proposals`, undefined),
+  createGapFillProposal: (csrf: string, itineraryId: string) => request<GapFillProposal>(
+    `/itineraries/${encodeURIComponent(itineraryId)}/gap-fill-proposals`, csrf, json('POST', {})),
+  acceptGapFillProposal: (csrf: string, itineraryId: string, proposalId: string, body: {
+    candidate_ids: string[]; rejected_candidate_ids: string[];
+    expected_itinerary_revision: number; expected_trip_profile_version: number;
+  }) => request<ItineraryRecord>(
+    `/itineraries/${encodeURIComponent(itineraryId)}/gap-fill-proposals/${encodeURIComponent(proposalId)}/accept`, csrf, json('POST', body)),
+  discardGapFillProposal: (csrf: string, itineraryId: string, proposalId: string) => request<{ discarded: true }>(
+    `/itineraries/${encodeURIComponent(itineraryId)}/gap-fill-proposals/${encodeURIComponent(proposalId)}`, csrf, { method: 'DELETE' }),
   deleteAccount: (csrf: string) => request<void>('/auth/me', csrf, { method: 'DELETE' }),
 };

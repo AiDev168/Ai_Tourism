@@ -24,8 +24,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from check_rahgard_v2_ledger import (
-    check_current_0028_snapshot,
-    check_current_0030_snapshot,
+    check_current_0028_snapshot, check_current_0030_snapshot, check_current_0031_snapshot,
     check_current_snapshot,
 )
 
@@ -140,6 +139,10 @@ def capture(manifest: dict, source_sha: str, backup_dir: Path, key_dir: Path) ->
     elif ledger[-1]["migration_id"] == "0030_server_operator_provider_admin_grant":
         check_current_0030_snapshot(manifest, source_sha)
         baseline = "0030"
+        release_commit = manifest["vps"]["release_commit"]
+    elif ledger[-1]["migration_id"] == "0031_mixed_itinerary_provenance":
+        check_current_0031_snapshot(manifest, source_sha)
+        baseline = "0031"
         release_commit = manifest["vps"]["release_commit"]
     else:
         raise ValueError("Backup snapshot must match an exact supported 0023, 0028 or 0030 ledger")

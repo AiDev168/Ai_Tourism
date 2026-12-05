@@ -202,8 +202,10 @@ export function PartnerWorkspace({ locale, csrfToken }: { locale: Locale; csrfTo
                   : (locale === 'fa-IR' ? 'این برنامه روزهای بدون مکان برنامه‌ریزی‌شده دارد.' : locale === 'ar' ? 'تتضمن الخطة أياماً بلا أماكن مخططة.' : 'Some days have no planned place.')}</p>
                 <ol>{stops.map((stop,position) => <li key={String(stop.stop_id ?? position)} dir="auto">
                   {locale === 'fa-IR' ? 'روز' : locale === 'ar' ? 'اليوم' : 'Day'} {String(stop.day_number ?? '—')} · {String(stop.name ?? '')}
-                  <p className={stop.source_kind === 'traveler_entered' ? 'partner-unverified-label' : 'destination-provenance'}>
-                    {stop.source_kind === 'traveler_entered'
+                  <p className={stop.source_kind !== 'catalogue_published' ? 'partner-unverified-label' : 'destination-provenance'}>
+                    {stop.source_kind === 'ai_model_unverified'
+                      ? (locale === 'fa-IR' ? 'پیشنهاد دانش هوش مصنوعی — تأییدنشده' : locale === 'ar' ? 'اقتراح مولّد بالذكاء الاصطناعي — غير موثق' : 'AI-generated suggestion — unverified')
+                      : stop.source_kind === 'traveler_entered'
                       ? (locale === 'fa-IR' ? 'مکان واردشده توسط شما' : locale === 'ar' ? 'مكان أدخله المسافر' : 'Traveler-entered place')
                       : String(stop.current_publication_status ?? '') === 'withdrawn'
                         ? (locale === 'fa-IR' ? 'مقصد منتشرشده در گذشته؛ اکنون منتشر نیست' : locale === 'ar' ? 'وجهة منشورة سابقاً ولم تعد منشورة' : 'Previously published; now withdrawn')

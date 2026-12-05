@@ -38,6 +38,7 @@ class ActiveRoute:
     generation: int
     config: Mapping[str, Any] | None
     secret_ref: str | None
+    profile_id: UUID | None = None
 
 
 def _validate_capability(capability: str) -> str:
@@ -327,7 +328,7 @@ class ProviderRegistry:
         cap = _validate_capability(capability)
         with self._connect() as conn:
             cur = conn.execute(
-                """SELECT a.capability,a.revision_id,a.generation,r.config,r.secret_ref
+                """SELECT a.capability,a.revision_id,a.generation,r.config,r.secret_ref,r.profile_id
                    FROM ai_provider.active_routes a
                    LEFT JOIN ai_provider.revisions r ON r.revision_id=a.revision_id
                    WHERE a.capability=%s""",
@@ -336,7 +337,8 @@ class ProviderRegistry:
             item = _row(cur)
             if item is None:
                 raise RegistryNotFound("Provider route was not found")
-            return ActiveRoute(cap, item["revision_id"], item["generation"], item["config"], item["secret_ref"])
+            return ActiveRoute(cap, item["revision_id"], item["generation"], item["config"],
+                               item["secret_ref"], item["profile_id"])
 
     def validated_snapshot(self, capability: str, revision_id: UUID) -> ActiveRoute:
         """Resolve one exact, validated revision for explicit fallback routing.

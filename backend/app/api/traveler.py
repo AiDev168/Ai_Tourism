@@ -1,11 +1,13 @@
 """Owner-scoped authenticated conversation, trip, recommendation and itinerary API."""
 
 import asyncio
+import hashlib
 import logging
+import json
 from datetime import datetime, timezone
 from collections.abc import Callable, Sequence
 from typing import Annotated, Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, Query, Response
 from fastapi.responses import JSONResponse
@@ -26,6 +28,7 @@ from app.modules.recommendation.catalogue_decision import (
     CataloguePlanner,
     production_catalogue_bundle as _read_production_catalogue_bundle,
 )
+from app.modules.provider_admin.effective_route import effective_chat_mode
 from app.modules.retrieval.contracts import RetrievalPort
 from app.modules.retrieval.owner_http import OwnerRagHttpAdapter
 from app.modules.retrieval.identity_mapping import PublishedClaimProjection
@@ -71,13 +74,30 @@ from app.modules.trip.schemas import (
     StartConversationResponse,
     TripDeleteResponse,
     TripResponse,
-    SupplementalStopEdit,
     UpdateItineraryRequest,
     UpdateProvisionalItineraryRequest,
+    AcceptGapFillProposalRequest,
+    GapFillProposalResponse,
 )
 
 logger = logging.getLogger("ai_tourism.traveler")
 router = APIRouter(prefix="/api/v1", tags=["traveler"])
+
+
+def get_gap_fill_managed_route(settings: Annotated[Settings, Depends(get_settings)]) -> bool:
+    """Use the same explicit managed-route switch as normal assistant traffic."""
+    return effective_chat_mode(settings) == "managed"
+
+
+def _make_gap_fill_runtime(settings: Settings):
+    from app.modules.provider_admin.runtime import make_admin_chat_runtime
+
+    return make_admin_chat_runtime(settings)
+
+
+def get_gap_fill_runtime_factory() -> Callable[[Settings], Any]:
+    """Defer runtime construction until after catalogue/profile eligibility checks."""
+    return _make_gap_fill_runtime
 
 
 @router.post("/requirements/interpret", response_model=TripInterpretationResponse)
@@ -791,7 +811,10 @@ def _enrich_itinerary(
     for stop in row.get("supplemental_stops", []):
         if not isinstance(stop, dict):
             continue
-        supplemental.append({**stop, "source_kind": "traveler_entered", "verification_status": "unverified"})
+        source_kind = stop.get("source_kind") if stop.get("source_kind") in {
+            "traveler_entered", "ai_model_unverified"
+        } else "traveler_entered"
+        supplemental.append({**stop, "source_kind": source_kind, "verification_status": "unverified"})
     combined = [
         {"stop_key": f"catalogue:{stop['itinerary_stop_id']}", "stop_type": "catalogue",
          "day_number": stop["day_number"], "stop_order": stop["stop_order"],
@@ -807,7 +830,7 @@ def _enrich_itinerary(
     ] + [
         {"stop_key": f"supplemental:{stop['supplemental_stop_id']}", "stop_type": "supplemental",
          "day_number": stop["day_number"], "stop_order": stop["stop_order"],
-         "source_kind": "traveler_entered", "name": stop["name"],
+         "source_kind": stop["source_kind"], "name": stop["name"],
          "verification_status": "unverified", "notes_by_locale": stop["notes_by_locale"]}
         for stop in supplemental
     ]
@@ -951,6 +974,7 @@ def update_itinerary(
             title_by_locale=body.title_by_locale,
             stops=stops,
             supplemental_stops=supplemental,
+            actor_id=principal.user_id,
             new_source_snapshots={
                 str(current_rec_ids[destination_id]): {
                     "canonical_name": item.canonical_name,
@@ -975,6 +999,251 @@ def update_itinerary(
         return _error(409, "version_conflict")
     except TravelerInvalidState:
         return _error(409, "itinerary_item_not_eligible")
+    except Exception:
+        return _database_unavailable()
+
+
+def _gap_fill_fingerprint(outcome: Any, recommendation_ids: dict[str, UUID],
+                          profile_version: int, by_id: dict[str, ProductionDestinationItem],
+                          evidence: dict[str, list[dict[str, Any]]]) -> str:
+    payload = {
+        "profile_version": profile_version,
+        "eligible": [{"destination_id": item.destination_id,
+                      "recommendation_id": str(recommendation_ids.get(item.destination_id)),
+                      "catalogue_record": by_id[item.destination_id].model_dump(mode="json"),
+                      "evidence": evidence.get(item.destination_id, [])}
+                     for item in sorted(outcome.items, key=lambda row: row.destination_id)
+                     if item.destination_id in by_id],
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":"),
+                                      default=str).encode()).hexdigest()
+
+
+def _gap_fill_proposal_response(proposal: dict[str, Any], itinerary_id: UUID) -> dict[str, Any]:
+    return {
+        "proposal_id": proposal["proposal_id"], "itinerary_id": itinerary_id,
+        "itinerary_revision": proposal["itinerary_revision"],
+        "trip_profile_version": proposal["trip_profile_version"],
+        "recommendation_request_id": proposal["recommendation_request_id"],
+        "generated_at": proposal["generated_at"], "expires_at": proposal["expires_at"],
+        "status": proposal["status"], "days": proposal.get("candidates") or [],
+    }
+
+
+def _gap_fill_current_state(settings: Settings, repository: TravelerRepository,
+                            user_id: UUID, itinerary_id: UUID):
+    existing = repository.itinerary(user_id, itinerary_id)
+    if existing is None:
+        raise TravelerNotFound
+    trip = repository.trip(user_id, existing["trip_id"])
+    if trip is None:
+        raise TravelerNotFound
+    recommendation_id = existing["recommendation_request_id"]
+    if (trip.get("duration_days") is None or existing["day_count"] != trip["duration_days"]
+            or trip.get("latest_recommendation_request_id") != recommendation_id):
+        raise TravelerConflict
+    context = repository.recommendation_context(user_id, existing["trip_id"], recommendation_id)
+    if (context is None or (context.get("input_snapshot") or {}).get("trip_version") != trip["version"]):
+        raise TravelerConflict
+    outcome, by_id, current_ids, _scores, evidence = _current_recommendations(
+        settings, repository, user_id, existing["trip_id"], recommendation_id,
+    )
+    if outcome.status != "available" or not outcome.items:
+        raise TravelerInvalidState
+    # Every saved canonical stop must still resolve to the same current,
+    # published recommendation identity before AI completion is offered.
+    for stop in existing["stops"]:
+        destination_id = str(stop["destination_id"])
+        if destination_id not in by_id or current_ids.get(destination_id) != stop["recommendation_id"]:
+            raise TravelerConflict
+    occupied = {stop["day_number"] for stop in existing["stops"]}
+    occupied.update(stop["day_number"] for stop in existing.get("supplemental_stops", []))
+    empty_days = [day for day in range(1, existing["day_count"] + 1) if day not in occupied]
+    if not empty_days:
+        raise TravelerInvalidState
+    return existing, trip, outcome, by_id, current_ids, evidence, empty_days
+
+
+@router.get("/itineraries/{itinerary_id}/gap-fill-proposals", response_model=GapFillProposalResponse | None)
+def get_pending_gap_fill_proposal(
+    itinerary_id: UUID,
+    response: Response,
+    principal: Annotated[Principal, Depends(get_principal)],
+    repository: Annotated[TravelerRepository, Depends(get_traveler_repository)],
+):
+    _mark_no_store(response)
+    try:
+        existing = repository.itinerary(principal.user_id, itinerary_id)
+        if existing is None:
+            return _owner_missing()
+        proposal = repository.pending_gap_fill_proposal(user_id=principal.user_id, itinerary_id=itinerary_id)
+        return _gap_fill_proposal_response(proposal, itinerary_id) if proposal else None
+    except Exception:
+        return _database_unavailable()
+
+
+@router.post("/itineraries/{itinerary_id}/gap-fill-proposals", response_model=GapFillProposalResponse, status_code=201)
+async def create_gap_fill_proposal(
+    itinerary_id: UUID,
+    response: Response,
+    principal: Annotated[Principal, Depends(get_principal)],
+    _csrf: Annotated[None, Depends(require_authenticated_csrf)],
+    repository: Annotated[TravelerRepository, Depends(get_traveler_repository)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    managed_route: Annotated[bool, Depends(get_gap_fill_managed_route)],
+    runtime_factory: Annotated[Callable[[Settings], Any], Depends(get_gap_fill_runtime_factory)],
+):
+    _mark_no_store(response)
+    attempt_id = None
+    failure_phase = "eligibility"
+    try:
+        existing, trip, outcome, by_id, current_ids, evidence, empty_days = _gap_fill_current_state(
+            settings, repository, principal.user_id, itinerary_id,
+        )
+        if not managed_route:
+            return _error(503, "managed_chat_unavailable")
+        attempt_id = repository.reserve_gap_fill_attempt(user_id=principal.user_id, itinerary_id=itinerary_id)
+        if attempt_id is None:
+            return _error(429, "gap_fill_rate_limited")
+        failure_phase = "runtime_construction"
+        profile = trip.get("confirmed_requirements") or {}
+        profile_fields = {key: profile.get(key) for key in (
+            "origin", "destination", "destinations", "duration_days", "travel_dates",
+            "traveler_count", "budget", "interests", "interest", "hard_constraints",
+            "hard_constraint", "accessibility", "travel_difficulty", "weather_preference", "local_cuisine",
+        ) if profile.get(key) is not None}
+        canonical_context = [
+            {"day_number": stop["day_number"], "name": stop.get("source_snapshot", {}).get("canonical_name", "")}
+            for stop in existing["stops"]
+        ]
+        context_payload = {
+            "confirmed_trip_requirements": profile_fields,
+            "existing_published_stops": canonical_context,
+            "empty_day_numbers": empty_days,
+            "catalogue_destinations": [
+                {"published_name": by_id[item.destination_id].canonical_name,
+                 "city": by_id[item.destination_id].city_name}
+                for item in outcome.items if item.destination_id in by_id
+            ][:30],
+        }
+        from app.modules.integrations.chat_adapter import ChatRequest
+        runtime = runtime_factory(settings)
+        failure_phase = "provider_invoke"
+        reply, route = await runtime.invoke_active_attributed(ChatRequest(
+            locale=trip["locale"], text="Traveler explicitly requested AI completion of empty itinerary days.",
+            gap_fill_days=empty_days,
+            gap_fill_context=json.dumps(context_payload, ensure_ascii=False, separators=(",", ":")),
+        ))
+        suggestions = reply.gap_fill_suggestions or []
+        if not any(day.alternatives for day in suggestions):
+            repository.finish_gap_fill_attempt(user_id=principal.user_id, attempt_id=attempt_id, outcome="failed")
+            return _error(422, "no_useful_gap_fill_suggestions")
+        candidates = []
+        for day in suggestions:
+            alternatives = []
+            for item in day.alternatives:
+                candidate = item.model_dump(mode="json")
+                candidate.update({"candidate_id": str(uuid4()),
+                                  "day_number": day.day_number})
+                alternatives.append(candidate)
+            candidates.append({"day_number": day.day_number, "alternatives": alternatives})
+        fingerprint = _gap_fill_fingerprint(outcome, current_ids, trip["version"], by_id, evidence)
+        failure_phase = "proposal_persistence"
+        proposal = repository.create_gap_fill_proposal(
+            user_id=principal.user_id, trip_id=trip["trip_id"], itinerary_id=itinerary_id,
+            itinerary_revision=existing["revision"], trip_profile_version=trip["version"],
+            recommendation_request_id=existing["recommendation_request_id"],
+            catalogue_fingerprint=fingerprint, provider_profile_id=route["profile_id"],
+            provider_revision_id=route["revision_id"], activation_generation=route["generation"],
+            candidates=candidates, attempt_id=attempt_id,
+        )
+        return _gap_fill_proposal_response({**proposal, "itinerary_revision": existing["revision"],
+                                           "trip_profile_version": trip["version"],
+                                           "recommendation_request_id": existing["recommendation_request_id"],
+                                           "candidates": candidates}, itinerary_id)
+    except CatalogueUnavailableError:
+        return _error(503, "catalogue_unavailable")
+    except TravelerNotFound:
+        return _owner_missing()
+    except TravelerConflict:
+        return _error(409, "itinerary_or_profile_version_stale")
+    except TravelerInvalidState:
+        return _error(409, "gap_fill_not_eligible")
+    except Exception as error:
+        if attempt_id is not None:
+            try:
+                repository.finish_gap_fill_attempt(user_id=principal.user_id, attempt_id=attempt_id, outcome="failed")
+            except Exception:
+                pass
+        logger.warning("traveler.gap_fill_generation_failed phase=%s error_type=%s sqlstate=%s",
+                       failure_phase, type(error).__name__, getattr(error, "sqlstate", None))
+        return _error(503, "gap_fill_unavailable")
+
+
+@router.post("/itineraries/{itinerary_id}/gap-fill-proposals/{proposal_id}/accept", response_model=ItineraryResponse)
+def accept_gap_fill_proposal(
+    itinerary_id: UUID,
+    proposal_id: UUID,
+    body: AcceptGapFillProposalRequest,
+    response: Response,
+    principal: Annotated[Principal, Depends(get_principal)],
+    _csrf: Annotated[None, Depends(require_authenticated_csrf)],
+    repository: Annotated[TravelerRepository, Depends(get_traveler_repository)],
+    settings: Annotated[Settings, Depends(get_settings)],
+):
+    _mark_no_store(response)
+    try:
+        proposal = repository.gap_fill_proposal(user_id=principal.user_id, proposal_id=proposal_id)
+        if proposal is None or proposal["itinerary_id"] != itinerary_id:
+            return _owner_missing()
+        existing, trip, outcome, by_id, current_ids, evidence, empty_days = _gap_fill_current_state(
+            settings, repository, principal.user_id, itinerary_id,
+        )
+        if any(day not in empty_days for day in [
+            item["day_number"] for group in proposal.get("candidates", [])
+            for item in group.get("alternatives", []) if UUID(str(item["candidate_id"])) in body.candidate_ids
+        ]):
+            return _error(409, "gap_fill_target_day_changed")
+        fingerprint = _gap_fill_fingerprint(outcome, current_ids, trip["version"], by_id, evidence)
+        repository.accept_gap_fill_proposal(
+            user_id=principal.user_id, proposal_id=proposal_id, candidate_ids=body.candidate_ids,
+            rejected_candidate_ids=body.rejected_candidate_ids,
+            expected_itinerary_revision=body.expected_itinerary_revision,
+            expected_trip_profile_version=body.expected_trip_profile_version,
+            current_recommendation_request_id=existing["recommendation_request_id"],
+            current_catalogue_fingerprint=fingerprint,
+        )
+        result = repository.itinerary(principal.user_id, itinerary_id)
+        return _enrich_itinerary(result, by_id)
+    except CatalogueUnavailableError:
+        return _error(503, "catalogue_unavailable")
+    except TravelerNotFound:
+        return _owner_missing()
+    except TravelerConflict:
+        return _error(409, "gap_fill_proposal_stale_or_expired")
+    except TravelerInvalidState:
+        return _error(422, "invalid_gap_fill_selection")
+    except Exception:
+        return _database_unavailable()
+
+
+@router.delete("/itineraries/{itinerary_id}/gap-fill-proposals/{proposal_id}")
+def discard_gap_fill_proposal(
+    itinerary_id: UUID,
+    proposal_id: UUID,
+    response: Response,
+    principal: Annotated[Principal, Depends(get_principal)],
+    _csrf: Annotated[None, Depends(require_authenticated_csrf)],
+    repository: Annotated[TravelerRepository, Depends(get_traveler_repository)],
+):
+    _mark_no_store(response)
+    try:
+        proposal = repository.gap_fill_proposal(user_id=principal.user_id, proposal_id=proposal_id)
+        if proposal is None or proposal["itinerary_id"] != itinerary_id:
+            return _owner_missing()
+        if not repository.discard_gap_fill_proposal(user_id=principal.user_id, proposal_id=proposal_id):
+            return _error(409, "gap_fill_proposal_stale_or_expired")
+        return {"discarded": True}
     except Exception:
         return _database_unavailable()
 

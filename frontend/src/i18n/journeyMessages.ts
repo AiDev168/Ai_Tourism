@@ -540,6 +540,27 @@ export const recommendationCodeMessages: Record<Locale, Record<string, string>> 
 };
 
 /** Map backend codes to reviewed UI copy without exposing entity IDs or tag text. */
+export const gapFillMessages: Record<Locale, {
+  action: string; disclosure: string; accept: string; reject: string;
+  leaveUnplanned: string; discard: string; pending: string; duration: string;
+}> = {
+  'fa-IR': { action: 'پیشنهاد هوش مصنوعی برای روزهای خالی',
+    disclosure: 'این پیشنهادها از دانش مدل هوش مصنوعی هستند و در پایگاه منتشرشده رهگرد تأیید نشده‌اند. فقط گزینه‌های انتخاب‌شده ذخیره می‌شوند.',
+    accept: 'افزودن گزینه‌های انتخاب‌شده به برنامه', reject: 'رد این پیشنهاد',
+    leaveUnplanned: 'این روز خالی بماند', discard: 'رد همهٔ پیشنهادها',
+    pending: 'پیشنهادها آمادهٔ بررسی شما هستند.', duration: 'مدت تقریبی بازدید (دقیقه)' },
+  'en-US': { action: 'Suggest options for empty days with AI',
+    disclosure: 'These are AI model suggestions and are not verified in Rahgard’s published catalogue. Only options you select will be saved.',
+    accept: 'Add selected options to itinerary', reject: 'Reject this suggestion',
+    leaveUnplanned: 'Leave this day unplanned', discard: 'Discard all suggestions',
+    pending: 'Suggestions are ready for your review.', duration: 'Approximate visit (minutes)' },
+  ar: { action: 'اقتراح خيارات للأيام الفارغة بالذكاء الاصطناعي',
+    disclosure: 'هذه اقتراحات من معرفة نموذج الذكاء الاصطناعي وليست موثقة في دليل رهگرد المنشور. لن يُحفظ إلا ما تختاره.',
+    accept: 'إضافة الخيارات المحددة إلى الخطة', reject: 'رفض هذا الاقتراح',
+    leaveUnplanned: 'اترك هذا اليوم بلا تخطيط', discard: 'حذف جميع الاقتراحات',
+    pending: 'الاقتراحات جاهزة لمراجعتك.', duration: 'مدة الزيارة التقريبية (دقيقة)' },
+};
+
 export function localizeRecommendationCode(locale: Locale, code: string): string {
   if (/^destination:\d+$/.test(code)) return recommendationCodeMessages[locale].selected_area_match;
   if (code.startsWith('interest:') && code.length > 'interest:'.length) {

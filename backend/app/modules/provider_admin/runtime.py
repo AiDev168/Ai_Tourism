@@ -145,6 +145,34 @@ class AdminManagedCapabilityAdapter:
         except Exception:
             raise AiCapabilityUnavailable() from None
 
+    async def invoke_active_attributed(self, request):
+        """Invoke the selected validated Chat revision and return safe identity metadata.
+
+        Gap-fill proposals persist the route actually used. This path deliberately
+        has no implicit fallback: a gap proposal must be attributable to one
+        selected revision, and provider unavailability must preserve the plan.
+        """
+        if self.capability != AiCapability.CHAT:
+            raise AiCapabilityUnavailable()
+        started = perf_counter()
+        try:
+            snapshot = await asyncio.to_thread(self.registry.active_snapshot, "chat")
+            if snapshot.revision_id is None or snapshot.config is None or snapshot.profile_id is None:
+                raise AiCapabilityUnavailable()
+            result = await self._invoke_snapshot(snapshot, request)
+            await self._record(snapshot.revision_id, "success", started)
+            return result, {
+                "profile_id": snapshot.profile_id,
+                "revision_id": snapshot.revision_id,
+                "generation": snapshot.generation,
+            }
+        except AiCapabilityUnavailable:
+            if "snapshot" in locals() and snapshot.revision_id is not None:
+                await self._record(snapshot.revision_id, "unavailable", started)
+            raise
+        except Exception:
+            raise AiCapabilityUnavailable() from None
+
     async def _invoke_explicit_fallback(self, request, started: float):
         """Try only this capability's administrator-approved fallback order."""
         capability = self.capability.value

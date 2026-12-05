@@ -180,6 +180,7 @@ async function startApi() {
     RAHGARD_RUN_GEO_QA: realGeoMode ? '1' : '0',
     RAHGARD_NATIONAL_CATALOGUE_E2E: nationalCatalogueMode ? '1' : '0',
     RAHGARD_MIXED_ITINERARY_E2E: process.env.RAHGARD_MIXED_ITINERARY_E2E === '1' ? '1' : '0',
+    RAHGARD_GAP_FILL_E2E: process.env.RAHGARD_GAP_FILL_E2E === '1' ? '1' : '0',
     AUTH_TEST_DATABASE_HOST: process.env.AUTH_TEST_DATABASE_HOST,
     AUTH_TEST_DATABASE_PORT: process.env.AUTH_TEST_DATABASE_PORT,
     AUTH_TEST_DATABASE_NAME: process.env.AUTH_TEST_DATABASE_NAME,
@@ -222,6 +223,7 @@ async function startApi() {
   let safeAssistantFailure = '';
   let safeChatUpstreamStatus = '';
   let safeCatalogueFailure = '';
+  let safeGapFillFailure = '';
   child.stderr.on('data', chunk => {
     const safeChunk = chunk.toString('utf8');
     const upstreamStatusMatch = safeChunk.match(/chat\.upstream\.unavailable status_code=(\d{3})/);
@@ -230,6 +232,8 @@ async function startApi() {
     if (assistantMatch) safeAssistantFailure = `${assistantMatch[1]}_${assistantMatch[2]}`;
     const catalogueMatch = safeChunk.match(/catalogue_review\.(decision|publication)_(failed|denied) phase=([a-z_]+) sqlstate=([A-Z0-9]+)(?: error_type=([A-Za-z]+))?/);
     if (catalogueMatch) safeCatalogueFailure = `${catalogueMatch[1]}_${catalogueMatch[2]}_${catalogueMatch[3]}_${catalogueMatch[4]}_${catalogueMatch[5] || 'unknown'}`;
+    const gapFillMatch = safeChunk.match(/traveler\.gap_fill_generation_failed phase=([a-z_]+) error_type=([A-Za-z]+) sqlstate=(None|[A-Z0-9]{5})/);
+    if (gapFillMatch) safeGapFillFailure = `${gapFillMatch[1]}_${gapFillMatch[2]}_${gapFillMatch[3]}`;
     const match = safeChunk.match(/E2E server failed closed: ([A-Za-z]+Error)/);
     if (match) {
       safeErrorType = match[1].toLowerCase();
@@ -260,7 +264,8 @@ async function startApi() {
   return { child, pipe, controlPort, controlToken, ownerRagEnabled: ownerRag.enabled,
     safeAssistantFailure: () => safeAssistantFailure,
     safeChatUpstreamStatus: () => safeChatUpstreamStatus,
-    safeCatalogueFailure: () => safeCatalogueFailure };
+    safeCatalogueFailure: () => safeCatalogueFailure,
+    safeGapFillFailure: () => safeGapFillFailure };
 }
 
 async function startWeb() {
@@ -2085,6 +2090,92 @@ async function runPersistedFifteenDayFixture(page, companyPage, api, csrf, local
       throw new Error('real_browser_fifteen_day_partial_itinerary_failed');
     }
     assertNoInventedSchedule(created, { coordinateAware: true });
+    let gapFillAcceptance = null;
+    if (process.env.RAHGARD_GAP_FILL_E2E === '1') {
+      const gapCallsBefore = await checkedControl(api.controlPort, api.controlToken, { action: 'gap_fill_call_status' });
+      if (!gapCallsBefore.enabled || !gapCallsBefore.simulated) {
+        throw new Error(`isolated_gap_fill_simulator_not_ready_enabled_${gapCallsBefore.enabled}_simulated_${gapCallsBefore.simulated}_calls_${gapCallsBefore.calls}`);
+      }
+      const pendingResponse = page.waitForResponse(response =>
+        new URL(response.url()).pathname === `/api/v1/itineraries/${itineraryId}/gap-fill-proposals`
+        && response.request().method() === 'POST');
+      await page.locator('.gap-fill-review > button').click();
+      const proposalResponse = await pendingResponse;
+      const proposal = await proposalResponse.json();
+      if (proposalResponse.status() !== 201) {
+        const failureStatus = await checkedControl(api.controlPort, api.controlToken, { action: 'gap_fill_call_status' });
+        throw new Error(`gap_fill_proposal_request_failed_status=${proposalResponse.status()}_code=${proposal.error?.code ?? 'none'}_type=${failureStatus.failure_type ?? 'none'}_sqlstate=${failureStatus.sqlstate ?? 'none'}_phase=${api.safeGapFillFailure() || 'unrecorded'}`);
+      }
+      const proposalDays = proposal.days ?? [];
+      const expectedEmptyDays = created.unplanned_days;
+      if (proposal.status !== 'pending'
+        || proposal.itinerary_revision !== created.revision || proposalDays.length !== expectedEmptyDays.length
+        || JSON.stringify(proposalDays.map(day => day.day_number)) !== JSON.stringify(expectedEmptyDays)
+        || proposalDays.some(day => day.alternatives.length > 2
+          || day.alternatives.some(candidate => 'source_url' in candidate || 'destination_id' in candidate
+            || 'recommendation_id' in candidate || candidate.source_kind !== 'ai_model_unverified'
+            || candidate.verification_status !== 'unverified'))) {
+        const forbiddenKeys = [...new Set(proposalDays.flatMap(day => day.alternatives.flatMap(candidate =>
+          ['source_url', 'destination_id', 'recommendation_id']
+            .filter(key => key in candidate))))];
+        throw new Error(`gap_fill_proposal_contract_failed_status=${proposalResponse.status()}_proposal=${proposal.status ?? 'none'}_revision=${proposal.itinerary_revision ?? 'none'}_expected_revision=${created.revision}_days=${proposalDays.length}_expected_days=${expectedEmptyDays.length}_day_match=${JSON.stringify(proposalDays.map(day => day.day_number)) === JSON.stringify(expectedEmptyDays)}_forbidden=${forbiddenKeys.join(',')}`);
+      }
+      apiTrace.push({ method: 'POST', path: `/api/v1/itineraries/${itineraryId}/gap-fill-proposals`,
+        status: proposalResponse.status(), purpose: 'explicit_isolated_ai_gap_fill_request' });
+      const pendingDb = await checkedControl(api.controlPort, api.controlToken, {
+        action: 'gap_fill_database_snapshot', itinerary_id: itineraryId, proposal_id: proposal.proposal_id,
+      });
+      const beforeAccept = await requestBrowserJson(page, `/api/v1/itineraries/${itineraryId}`,
+        'GET', undefined, undefined, apiTrace);
+      if (pendingDb.revision !== created.revision || pendingDb.supplemental_count !== 0
+        || pendingDb.status !== 'pending' || beforeAccept.revision !== created.revision
+        || beforeAccept.supplemental_stops.length !== 0
+        || pendingDb.activation_generation !== 1 || !pendingDb.provider_profile_id || !pendingDb.provider_revision_id) {
+        throw new Error('pending_gap_fill_changed_itinerary_or_was_not_bound_to_route');
+      }
+      const firstGapDay = proposalDays[0];
+      const acceptedCandidate = firstGapDay.alternatives[0];
+      const rejectedCandidate = firstGapDay.alternatives[1];
+      if (!acceptedCandidate || !rejectedCandidate) throw new Error('gap_fill_test_alternatives_missing');
+      const acceptedCard = page.locator('.gap-fill-candidate').filter({ hasText: acceptedCandidate.name });
+      await acceptedCard.locator('input[type="radio"]').check();
+      const rejectedCard = page.locator('.gap-fill-candidate').filter({ hasText: rejectedCandidate.name });
+      await rejectedCard.getByRole('button', { name: /reject/i }).click();
+      const acceptResponsePending = page.waitForResponse(response =>
+        new URL(response.url()).pathname === `/api/v1/itineraries/${itineraryId}/gap-fill-proposals/${proposal.proposal_id}/accept`
+        && response.request().method() === 'POST');
+      await page.locator('.gap-fill-actions .primary').click();
+      const acceptResponse = await acceptResponsePending;
+      const accepted = await acceptResponse.json();
+      const acceptedDb = await checkedControl(api.controlPort, api.controlToken, {
+        action: 'gap_fill_database_snapshot', itinerary_id: itineraryId, proposal_id: proposal.proposal_id,
+      });
+      const gapCallsAfter = await checkedControl(api.controlPort, api.controlToken, { action: 'gap_fill_call_status' });
+      if (acceptResponse.status() !== 200) {
+        throw new Error(`gap_fill_accept_failed_status=${acceptResponse.status()}_code=${accepted.error?.code ?? 'none'}_db_status=${acceptedDb.status}_db_revision=${acceptedDb.revision}_proposal_revision=${acceptedDb.itinerary_revision}_db_supplemental=${acceptedDb.supplemental_count}`);
+      }
+      if (acceptResponse.status() !== 200 || accepted.revision !== created.revision + 1
+        || accepted.stops.length !== created.stops.length || accepted.supplemental_stops.length !== 1
+        || accepted.supplemental_stops[0].name !== acceptedCandidate.name
+        || accepted.supplemental_stops[0].source_kind !== 'ai_model_unverified'
+        || accepted.supplemental_stops[0].day_number !== firstGapDay.day_number
+        || accepted.combined_stops.length !== created.stops.length + 1
+        || acceptedDb.status !== 'accepted' || acceptedDb.revision !== accepted.revision
+        || acceptedDb.supplemental_count !== 1 || !acceptedDb.source_kinds.includes('ai_model_unverified')
+        || gapCallsAfter.calls !== gapCallsBefore.calls + 1) {
+        throw new Error(`gap_fill_acceptance_persistence_failed_status=${acceptResponse.status()}`);
+      }
+      apiTrace.push({ method: 'POST', path: `/api/v1/itineraries/${itineraryId}/gap-fill-proposals/${proposal.proposal_id}/accept`,
+        status: acceptResponse.status(), purpose: 'traveler_selected_one_rejected_one' });
+      gapFillAcceptance = {
+        mode: 'isolated_simulated_provider', providerInvocations: gapCallsAfter.calls,
+        eligibleEmptyDays: expectedEmptyDays.length, pendingDidNotMutatePlan: true,
+        acceptedCandidate: acceptedCandidate.name, rejectedCandidateNotPersisted: true,
+        itineraryRevision: accepted.revision, databaseProposalStatus: acceptedDb.status,
+        persistedSourceKind: accepted.supplemental_stops[0].source_kind,
+        actualModelInference: false,
+      };
+    }
     const catalogue = await requestBrowserJson(page, '/api/v1/catalog/destinations', 'GET', undefined, undefined, apiTrace);
     if (catalogue.count !== 0) throw new Error('test_fixture_leaked_to_production_catalogue');
 
@@ -2099,14 +2190,14 @@ async function runPersistedFifteenDayFixture(page, companyPage, api, csrf, local
     await page.locator('#itinerary-day-15').waitFor({ state: 'visible' });
     if (await page.locator('.saved-itinerary-days .itinerary-day').count() !== 15
       || await page.locator('.saved-stop').count() !== 4
-      || await page.locator('.unplanned-day').count() !== 13) {
+      || await page.locator('.unplanned-day').count() !== (gapFillAcceptance ? 12 : 13)) {
       throw new Error('real_persisted_fifteen_day_itinerary_not_restored_in_ui');
     }
     const manualPlace = 'Traveler-entered acceptance place';
     const firstDay = page.locator('.saved-itinerary-days .itinerary-day').first();
     await firstDay.locator('.add-itinerary-stop input').fill(manualPlace);
     await firstDay.locator('.add-itinerary-stop button').click();
-    const manualRow = page.locator('.supplemental-stop').first();
+    const manualRow = page.locator('.supplemental-stop').filter({ hasText: manualPlace }).first();
     await manualRow.waitFor({ state: 'visible' });
     if (!(await manualRow.textContent())?.includes('Traveler-entered location')) {
       throw new Error('mixed_itinerary_manual_source_label_missing');
@@ -2121,19 +2212,22 @@ async function runPersistedFifteenDayFixture(page, companyPage, api, csrf, local
     await page.locator('.itinerary-save-action').click();
     const mixedSaveResponse = await mixedSave;
     const mixedSaved = await mixedSaveResponse.json();
-    const savedManual = mixedSaved.supplemental_stops?.[0];
+    const savedManual = mixedSaved.supplemental_stops?.find(stop => stop.name === manualPlace);
+    const savedAiStop = mixedSaved.supplemental_stops?.find(stop => stop.source_kind === 'ai_model_unverified');
     const uniquePositions = new Set((mixedSaved.combined_stops ?? []).map(stop => `${stop.day_number}:${stop.stop_order}`));
     const reorderedCityStops = (mixedSaved.combined_stops ?? []).filter(stop => stop.day_number === cityDay)
       .sort((left, right) => left.stop_order - right.stop_order);
     const travelerStopIndex = reorderedCityStops.findIndex(stop => stop.source_kind === 'traveler_entered');
-    if (mixedSaveResponse.status() !== 200 || mixedSaved.revision !== 2
-      || mixedSaved.stops?.length !== 4 || mixedSaved.supplemental_stops?.length !== 1
+    if (mixedSaveResponse.status() !== 200 || mixedSaved.revision !== (gapFillAcceptance ? 3 : 2)
+      || mixedSaved.stops?.length !== 4 || mixedSaved.supplemental_stops?.length !== (gapFillAcceptance ? 2 : 1)
       || savedManual?.name !== manualPlace || !savedManual?.supplemental_stop_id
       || savedManual.source_kind !== 'traveler_entered' || savedManual.verification_status !== 'unverified'
+      || (gapFillAcceptance && (!savedAiStop || savedAiStop.source_kind !== 'ai_model_unverified'))
       || uniquePositions.size !== mixedSaved.combined_stops?.length
       || travelerStopIndex < 1 || travelerStopIndex >= reorderedCityStops.length - 1
       || mixedSaved.combined_stops?.filter(stop => stop.source_kind === 'catalogue_published').length !== 4
-      || mixedSaved.combined_stops?.filter(stop => stop.source_kind === 'traveler_entered').length !== 1) {
+      || mixedSaved.combined_stops?.filter(stop => stop.source_kind === 'traveler_entered').length !== 1
+      || mixedSaved.combined_stops?.filter(stop => stop.source_kind === 'ai_model_unverified').length !== (gapFillAcceptance ? 1 : 0)) {
       throw new Error(`mixed_itinerary_manual_stop_persistence_contract_failed_status=${mixedSaveResponse.status()}_code=${mixedSaved.error?.code ?? 'none'}_revision=${mixedSaved.revision ?? 'none'}_catalogue=${mixedSaved.stops?.length ?? -1}_supplemental=${mixedSaved.supplemental_stops?.length ?? -1}_unique_positions=${uniquePositions.size}_combined=${mixedSaved.combined_stops?.length ?? -1}_manual_index=${travelerStopIndex}`);
     }
     apiTrace.push({ method: 'PUT', path: `/api/v1/itineraries/${itineraryId}`, status: mixedSaveResponse.status(), purpose: 'mixed_itinerary_add_manual_stop' });
@@ -2151,12 +2245,16 @@ async function runPersistedFifteenDayFixture(page, companyPage, api, csrf, local
     await page.locator(`.history-trip[data-trip-id="${trip.trip_id}"] > button`).first().click();
     await page.locator('#itinerary-day-15').waitFor({ state: 'visible' });
     const reopenedMixed = await requestBrowserJson(page, `/api/v1/itineraries/${itineraryId}`, 'GET', undefined, undefined, apiTrace);
-    if (reopenedMixed.revision !== 2 || reopenedMixed.supplemental_stops?.[0]?.supplemental_stop_id !== savedManual.supplemental_stop_id
-      || reopenedMixed.combined_stops?.length !== 5 || reopenedMixed.information_status !== 'mixed_unverified') {
+    if (reopenedMixed.revision !== (gapFillAcceptance ? 3 : 2)
+      || !reopenedMixed.supplemental_stops?.some(stop => stop.supplemental_stop_id === savedManual.supplemental_stop_id)
+      || reopenedMixed.combined_stops?.length !== (gapFillAcceptance ? 6 : 5)
+      || reopenedMixed.information_status !== 'mixed_unverified'
+      || (gapFillAcceptance && !reopenedMixed.combined_stops.some(stop => stop.source_kind === 'ai_model_unverified'))) {
       throw new Error('mixed_itinerary_save_logout_login_reopen_failed');
     }
-    await page.locator('.supplemental-stop input').first().fill('Traveler-entered acceptance place revised');
-    await page.locator('.supplemental-stop textarea').first().fill('Reopened edit persisted in the isolated database.');
+    const editableManual = page.locator('.supplemental-stop').filter({ hasText: manualPlace }).first();
+    await editableManual.locator('input').first().fill('Traveler-entered acceptance place revised');
+    await editableManual.locator('textarea').first().fill('Reopened edit persisted in the isolated database.');
     const lastDay = await page.locator('#itinerary-day-15').textContent();
     const localizedDay = await page.evaluate(({ localeValue }) => new Intl.NumberFormat(localeValue, {
       numberingSystem: localeValue === 'ar' ? 'arab' : localeValue === 'fa-IR' ? 'arabext' : 'latn',
@@ -2172,9 +2270,10 @@ async function runPersistedFifteenDayFixture(page, companyPage, api, csrf, local
     await page.locator('.saved-itinerary > button').last().click();
     const savedResponse = await savePending;
     const saved = await savedResponse.json();
-    if (savedResponse.status() !== 200 || saved.revision !== 3 || saved.day_count !== 15
-      || saved.stops?.length !== 3 || saved.supplemental_stops?.length !== 1
-      || saved.supplemental_stops?.[0]?.supplemental_stop_id !== savedManual.supplemental_stop_id) {
+    if (savedResponse.status() !== 200 || saved.revision !== (gapFillAcceptance ? 4 : 3) || saved.day_count !== 15
+      || saved.stops?.length !== 3 || saved.supplemental_stops?.length !== (gapFillAcceptance ? 2 : 1)
+      || !saved.supplemental_stops?.some(stop => stop.supplemental_stop_id === savedManual.supplemental_stop_id)
+      || (gapFillAcceptance && !saved.supplemental_stops.some(stop => stop.source_kind === 'ai_model_unverified'))) {
       throw new Error(`real_browser_itinerary_edit_not_persisted_status=${savedResponse.status()}_code=${saved.error?.code ?? 'none'}_revision=${saved.revision ?? 'none'}_catalogue=${saved.stops?.length ?? -1}_supplemental=${saved.supplemental_stops?.length ?? -1}`);
     }
     apiTrace.push({
@@ -2191,9 +2290,10 @@ async function runPersistedFifteenDayFixture(page, companyPage, api, csrf, local
       page, `/api/v1/itineraries/${itineraryId}`, 'GET', undefined, undefined, apiTrace,
     );
     assertNoInventedSchedule(reopened, { coordinateAware: true });
-    if (reopened.revision !== 3 || reopened.day_count !== 15 || reopened.stops?.length !== 3
-      || reopened.supplemental_stops?.length !== 1
-      || reopened.supplemental_stops?.[0]?.name !== 'Traveler-entered acceptance place revised'
+    if (reopened.revision !== (gapFillAcceptance ? 4 : 3) || reopened.day_count !== 15 || reopened.stops?.length !== 3
+      || reopened.supplemental_stops?.length !== (gapFillAcceptance ? 2 : 1)
+      || !reopened.supplemental_stops?.some(stop => stop.name === 'Traveler-entered acceptance place revised')
+      || (gapFillAcceptance && !reopened.supplemental_stops.some(stop => stop.source_kind === 'ai_model_unverified'))
       || reopened.unplanned_days?.length !== 12) {
       throw new Error('real_browser_itinerary_edit_reopen_mismatch');
     }
@@ -2232,6 +2332,7 @@ async function runPersistedFifteenDayFixture(page, companyPage, api, csrf, local
       initialUnplannedDays: 13, finalUnplannedDays: 12,
       geographicDayAssignments: { cityClusterDay: cityDay, regionalDay, cityClusterStops: cityFixtureIds.size, regionalStops: 1 },
       ownerRagProbe,
+      gapFillAcceptance,
       companySharing,
       apiTrace: apiTrace.filter(entry => /recommendations|itineraries/.test(entry.path)),
       noInventedScheduleFields: true,
@@ -2244,6 +2345,7 @@ async function runPersistedFifteenDayFixture(page, companyPage, api, csrf, local
 }
 
 async function verifyMixedItineraryCompanyRevision(page, companyPage, api, locale, fixture, companyPhone, companyUserId) {
+  const expectedTravelerStops = fixture.expectManualStop === false ? 0 : 1;
   const displayName = `V2 acceptance Company ${companyPhone.slice(-4)}`;
   await companyPage.selectOption('#locale', 'en-US');
   await companyPage.goto(`${webOrigin}/partners`, { waitUntil: 'domcontentloaded' });
@@ -2291,8 +2393,9 @@ async function verifyMixedItineraryCompanyRevision(page, companyPage, api, local
   const firstStops = firstPlan?.stops ?? [];
   if (firstRevisions.items?.length !== 1 || first?.event_kind !== 'request_shared'
     || firstStops.filter(stop => stop.source_kind === 'catalogue_published').length !== 3
-    || firstStops.filter(stop => stop.source_kind === 'traveler_entered').length !== 1
-    || !firstStops.some(stop => stop.name === 'Traveler-entered acceptance place revised')
+    || firstStops.filter(stop => stop.source_kind === 'traveler_entered').length !== expectedTravelerStops
+    || firstStops.filter(stop => stop.source_kind === 'ai_model_unverified').length !== (process.env.RAHGARD_GAP_FILL_E2E === '1' ? 1 : 0)
+    || (expectedTravelerStops > 0 && !firstStops.some(stop => stop.name === 'Traveler-entered acceptance place revised'))
     || !firstStops.filter(stop => stop.source_kind === 'catalogue_published')
       .every(stop => Array.isArray(stop.source_references))) {
     throw new Error('mixed_share_initial_snapshot_provenance_failed');
@@ -2305,14 +2408,17 @@ async function verifyMixedItineraryCompanyRevision(page, companyPage, api, local
   const companyPlan = companyPage.locator('.partner-readable-itinerary');
   await companyPlan.waitFor({ state: 'visible' });
   const renderedCompanyPlan = await companyPlan.textContent();
-  if (!renderedCompanyPlan?.includes('Traveler-entered acceptance place revised')
+  if ((expectedTravelerStops > 0 && !renderedCompanyPlan?.includes('Traveler-entered acceptance place revised'))
+      || (process.env.RAHGARD_GAP_FILL_E2E === '1'
+        && !renderedCompanyPlan?.includes('AI-generated suggestion \u2014 unverified'))
       || (await companyPage.locator('.partner-shared-plan').count()) !== 1) {
     throw new Error('mixed_share_company_rendered_plan_missing_or_duplicated');
   }
 
   const current = await requestBrowserJson(page, `/api/v1/itineraries/${fixture.itineraryId}`, 'GET');
   const updatedSupplemental = current.supplemental_stops.map(stop => ({
-    supplemental_stop_id: stop.supplemental_stop_id, name: 'Traveler-entered place revised after sharing',
+    supplemental_stop_id: stop.supplemental_stop_id,
+    name: stop.source_kind === 'ai_model_unverified' ? stop.name : 'Traveler-entered place revised after sharing',
     day_number: stop.day_number, stop_order: stop.stop_order, notes_by_locale: stop.notes_by_locale ?? {},
   }));
   const update = await requestBrowserJson(page, `/api/v1/itineraries/${fixture.itineraryId}`, 'PUT', fixture.travelerCsrfToken, {
@@ -2329,9 +2435,12 @@ async function verifyMixedItineraryCompanyRevision(page, companyPage, api, local
   const latest = finalRevisions.items?.find(item => item.revision_number === 2);
   const latestStops = latest?.itinerary_snapshot?.combined_itineraries?.[0]?.stops ?? [];
   if (finalRevisions.items?.length !== 2 || latest?.event_kind !== 'request_revised'
-    || !latestStops.some(stop => stop.name === 'Traveler-entered place revised after sharing')
+    || (expectedTravelerStops > 0 && !latestStops.some(stop => stop.name === 'Traveler-entered place revised after sharing'))
     || latestStops.filter(stop => stop.source_kind === 'catalogue_published').length !== 3
-    || latestStops.filter(stop => stop.source_kind === 'traveler_entered').length !== 1
+    || latestStops.filter(stop => stop.source_kind === 'traveler_entered').length !== expectedTravelerStops
+    || latestStops.filter(stop => stop.source_kind === 'ai_model_unverified').length !== (process.env.RAHGARD_GAP_FILL_E2E === '1' ? 1 : 0)
+    || (process.env.RAHGARD_GAP_FILL_E2E === '1'
+      && !latestStops.some(stop => stop.source_kind === 'ai_model_unverified' && stop.verification_status === 'unverified'))
     || JSON.stringify(firstSnapshot) !== JSON.stringify(finalRevisions.items
       .find(item => item.revision_number === 1)?.itinerary_snapshot)
     || !finalInbox.items?.some(item => item.share_id === shareId && item.event_kind === 'request_revised')) {
@@ -2340,13 +2449,14 @@ async function verifyMixedItineraryCompanyRevision(page, companyPage, api, local
   await companyPage.goto(`${webOrigin}/partners?org=${encodeURIComponent(organization.organization_id)}`
     + `&share=${encodeURIComponent(shareId)}&revision=2&view=itinerary`, { waitUntil: 'domcontentloaded' });
   await companyPage.locator('.partner-readable-itinerary').waitFor({ state: 'visible' });
-  if (!(await companyPage.locator('.partner-readable-itinerary').textContent())
+  if (expectedTravelerStops > 0 && !(await companyPage.locator('.partner-readable-itinerary').textContent())
     ?.includes('Traveler-entered place revised after sharing')) {
     throw new Error('mixed_share_revised_plan_not_visible_to_company');
   }
   return {
     companyRegistration: createResponse.status(), companyApprovedAndEligible: true,
-    consentedShare: true, initialRevision: { count: 1, canonicalStops: 3, travelerStops: 1 },
+    consentedShare: true, initialRevision: { count: 1, canonicalStops: 3, travelerStops: expectedTravelerStops,
+      aiUnverifiedStops: firstStops.filter(stop => stop.source_kind === 'ai_model_unverified').length },
     companyRenderedCombinedPlanOnce: true, postEditRevisionCount: finalRevisions.items.length,
     latestEvent: latest.event_kind, previousSnapshotImmutable: true,
   };
@@ -2364,9 +2474,9 @@ async function runGeoCatalogueLocale(browser, api, locale, audit, artifactRoot) 
   const roles = ['representative_point', 'representative_point',
     'representative_point', 'property_reference'];
   const prompts = {
-    'fa-IR': 'Ø¨Ø±Ø§ÛŒ Û±Ûµ Ø±ÙˆØ² Ø³ÙØ± Ø¨Ù‡ Ø´ÛŒØ±Ø§Ø²ØŒ Ø­Ø§ÙØ¸ÛŒÙ‡ØŒ Ø¨Ø§Øº Ø§Ø±Ù…ØŒ Ø¨Ø§Ø²Ø§Ø± ÙˆÚ©ÛŒÙ„ Ùˆ ØªØ®Øª Ø¬Ù…Ø´ÛŒØ¯',
+    'fa-IR': '\u0628\u0631\u0627\u06cc \u06f1\u06f5 \u0631\u0648\u0632 \u0633\u0641\u0631 \u0628\u0647 \u0634\u06cc\u0631\u0627\u0632\u060c \u062d\u0627\u0641\u0638\u06cc\u0647\u060c \u0628\u0627\u063a \u0627\u0631\u0645\u060c \u0628\u0627\u0632\u0627\u0631 \u0648\u06a9\u06cc\u0644 \u0648 \u062a\u062e\u062a \u062c\u0645\u0634\u06cc\u062f',
     'en-US': '15-day trip to Hafezieh, Eram Garden, Vakil Bazaar, and Persepolis in Fars',
-    ar: 'Ø±Ø­Ù„Ø© ØªØ¬Ø±ÙŠØ¨ÙŠØ© Ù„Ù…Ø¯Ø© Ù¡Ù¥ ÙŠÙˆÙ…Ø§Ù‹ Ø¥Ù„Ù‰ Ø­Ø§ÙØ¸ÙŠØ© ÙˆØ­Ø¯ÙŠÙ‚Ø© Ø¥Ø±Ù… ÙˆØ³ÙˆÙ‚ ÙˆÙƒÙŠÙ„ ÙˆØ¨Ø±Ø³Ø¨ÙˆÙ„ÙŠØ³',
+    ar: '\u0631\u062d\u0644\u0629 \u062a\u062c\u0631\u064a\u0628\u064a\u0629 \u0644\u0645\u062f\u0629 \u0661\u0665 \u064a\u0648\u0645\u0627\u064b \u0625\u0644\u0649 \u062d\u0627\u0641\u0638\u064a\u0629 \u0648\u062d\u062f\u064a\u0642\u0629 \u0625\u0631\u0645 \u0648\u0633\u0648\u0642 \u0648\u0643\u064a\u0644 \u0648\u0628\u0631\u0633\u0628\u0648\u0644\u064a\u0633',
   };
   const context = await browser.newContext({ locale });
   const page = await context.newPage();
@@ -2379,7 +2489,7 @@ async function runGeoCatalogueLocale(browser, api, locale, audit, artifactRoot) 
     await selectAndVerifyLocale(page, locale);
     const identity = await signIn(page, api.controlPort, api.controlToken, phone);
     authenticated = true;
-    const csrf = identity.csrfToken;
+    let csrf = identity.csrfToken;
     const trace = [];
     const catalog = await requestBrowserJson(
       page, '/api/v1/catalog/destinations', 'GET', undefined, undefined, trace);
@@ -2399,7 +2509,7 @@ async function runGeoCatalogueLocale(browser, api, locale, audit, artifactRoot) 
     const selectedIds = selected.map(item => item.destination_id);
     const names = selected.map(item => item.canonical_name);
     const requestText = browseScenario
-      ? 'Ø¨Ø±Ø§ÛŒ Û±Ûµ Ø±ÙˆØ² Ø³ÙØ± Ø¨Ø§ Ù…Ù‚ØµØ¯ÛŒ Ú©Ù‡ Ù‡Ù†ÙˆØ² Ø§Ù†ØªØ®Ø§Ø¨ Ù†Ø´Ø¯Ù‡ Ø§Ø³Øª'
+      ? '\u0628\u0631\u0627\u06cc \u06f1\u06f5 \u0631\u0648\u0632 \u0633\u0641\u0631 \u0628\u0627 \u0645\u0642\u0635\u062f\u06cc \u06a9\u0647 \u0647\u0646\u0648\u0632 \u0627\u0646\u062a\u062e\u0627\u0628 \u0646\u0634\u062f\u0647 \u0627\u0633\u062a'
       : prompts[locale];
     const interpretation = await requestBrowserJson(
       page, '/api/v1/requirements/interpret', 'POST', csrf,
@@ -2516,6 +2626,9 @@ async function runGeoCatalogueLocale(browser, api, locale, audit, artifactRoot) 
     const recommendationWait = page.waitForResponse(response =>
       new URL(response.url()).pathname === recommendationPath
       && response.request().method() === 'POST');
+    const planPath = tripPath + '/itineraries';
+    const planWait = page.waitForResponse(response =>
+      new URL(response.url()).pathname === planPath && response.request().method() === 'POST');
     await page.getByRole('button', { name: localeCopy[locale].find, exact: true }).click();
     const recommendationResponse = await recommendationWait;
     const recommendation = await recommendationResponse.json();
@@ -2528,14 +2641,6 @@ async function runGeoCatalogueLocale(browser, api, locale, audit, artifactRoot) 
       throw new Error('qa_real_geo_recommendation_not_real_canonical');
     }
     trace.push({ method: 'POST', path: recommendationPath, status: 201 });
-    await page.locator('#journey-day-count').waitFor({ state: 'visible' });
-    if (await page.locator('#journey-day-count').inputValue() !== '15') {
-      throw new Error('qa_real_geo_trip_duration_wrong');
-    }
-    const planPath = tripPath + '/itineraries';
-    const planWait = page.waitForResponse(response =>
-      new URL(response.url()).pathname === planPath && response.request().method() === 'POST');
-    await page.getByRole('button', { name: localeCopy[locale].createPlan, exact: true }).click();
     const planResponse = await planWait;
     const created = await planResponse.json();
     if (planResponse.status() !== 201 || !created.itinerary_id
@@ -2553,22 +2658,127 @@ async function runGeoCatalogueLocale(browser, api, locale, audit, artifactRoot) 
     assertNoInventedSchedule(created, { coordinateAware: true });
     trace.push({ method: 'POST', path: planPath, status: 201 });
 
+    let gapFillAcceptance = null;
+    if (process.env.RAHGARD_GAP_FILL_E2E === '1') {
+      const gapCallsBefore = await checkedControl(api.controlPort, api.controlToken, { action: 'gap_fill_call_status' });
+      if (!gapCallsBefore.enabled || !gapCallsBefore.simulated) {
+        throw new Error(`isolated_gap_fill_simulator_not_ready_enabled_${gapCallsBefore.enabled}_simulated_${gapCallsBefore.simulated}_calls_${gapCallsBefore.calls}`);
+      }
+      const proposalWait = page.waitForResponse(response =>
+        new URL(response.url()).pathname === `/api/v1/itineraries/${created.itinerary_id}/gap-fill-proposals`
+        && response.request().method() === 'POST');
+      await page.locator('.gap-fill-review > button').click();
+      const proposalResponse = await proposalWait;
+      const proposal = await proposalResponse.json();
+      if (proposalResponse.status() !== 201) {
+        throw new Error(`gap_fill_proposal_failed_status=${proposalResponse.status()}_code=${proposal.error?.code ?? 'none'}_phase=${api.safeGapFillFailure() || 'unrecorded'}`);
+      }
+      const proposalDays = proposal.days ?? [];
+      if (proposal.status !== 'pending' || proposal.itinerary_revision !== created.revision
+        || proposalDays.length !== 13 || proposalDays.some(day => day.alternatives.length > 2
+          || day.alternatives.some(candidate => candidate.source_kind !== 'ai_model_unverified'
+            || candidate.verification_status !== 'unverified' || 'source_url' in candidate
+            || 'destination_id' in candidate || 'recommendation_id' in candidate))) {
+        throw new Error('gap_fill_real_catalogue_proposal_contract_failed');
+      }
+      trace.push({ method: 'POST', path: `/api/v1/itineraries/${created.itinerary_id}/gap-fill-proposals`, status: 201 });
+      const pendingDb = await checkedControl(api.controlPort, api.controlToken, {
+        action: 'gap_fill_database_snapshot', itinerary_id: created.itinerary_id, proposal_id: proposal.proposal_id,
+      });
+      const pendingPlan = await requestBrowserJson(page, `/api/v1/itineraries/${created.itinerary_id}`,
+        'GET', undefined, undefined, trace);
+      if (pendingDb.status !== 'pending' || pendingDb.revision !== created.revision
+        || pendingDb.supplemental_count !== 0 || pendingPlan.revision !== created.revision
+        || pendingPlan.stops.length !== 4 || pendingPlan.supplemental_stops.length !== 0) {
+        throw new Error('gap_fill_pending_proposal_mutated_real_catalogue_plan');
+      }
+      const firstDay = proposalDays[0];
+      const acceptedCandidate = firstDay.alternatives[0];
+      const rejectedCandidate = firstDay.alternatives[1];
+      const acceptedCard = page.locator('.gap-fill-candidate').filter({ hasText: acceptedCandidate.name });
+      await acceptedCard.locator('input[type="radio"]').check();
+      await page.locator('.gap-fill-candidate').filter({ hasText: rejectedCandidate.name })
+        .locator('button').click();
+      const acceptWait = page.waitForResponse(response =>
+        new URL(response.url()).pathname === `/api/v1/itineraries/${created.itinerary_id}/gap-fill-proposals/${proposal.proposal_id}/accept`
+        && response.request().method() === 'POST');
+      await page.locator('.gap-fill-actions .primary').click();
+      const acceptedResponse = await acceptWait;
+      const accepted = await acceptedResponse.json();
+      const acceptedDb = await checkedControl(api.controlPort, api.controlToken, {
+        action: 'gap_fill_database_snapshot', itinerary_id: created.itinerary_id, proposal_id: proposal.proposal_id,
+      });
+      if (acceptedResponse.status() !== 200 || accepted.revision !== 2 || accepted.stops.length !== 4
+        || accepted.supplemental_stops.length !== 1 || accepted.supplemental_stops[0].name !== acceptedCandidate.name
+        || accepted.supplemental_stops[0].source_kind !== 'ai_model_unverified'
+        || accepted.supplemental_stops[0].day_number !== firstDay.day_number
+        || accepted.unplanned_days.length !== 12 || acceptedDb.status !== 'accepted'
+        || acceptedDb.revision !== 2 || acceptedDb.supplemental_count !== 1
+        || !acceptedDb.source_kinds.includes('ai_model_unverified')) {
+        throw new Error(`gap_fill_real_catalogue_acceptance_failed_status=${acceptedResponse.status()}_code=${accepted.error?.code ?? 'none'}`);
+      }
+      trace.push({ method: 'POST', path: `/api/v1/itineraries/${created.itinerary_id}/gap-fill-proposals/${proposal.proposal_id}/accept`, status: 200 });
+      const gapCallsAfter = await checkedControl(api.controlPort, api.controlToken, { action: 'gap_fill_call_status' });
+      if (gapCallsAfter.calls !== gapCallsBefore.calls + 1) throw new Error('gap_fill_provider_invocation_count_mismatch');
+      gapFillAcceptance = {
+        mode: 'isolated_simulated_provider', liveInference: false, invocations: gapCallsAfter.calls - gapCallsBefore.calls,
+        eligibleEmptyDays: 13, pendingDidNotMutatePlan: true, acceptedOnlySelectedCandidate: true,
+        proposalStatus: acceptedDb.status, revision: accepted.revision,
+        acceptedSourceKind: accepted.supplemental_stops[0].source_kind,
+      };
+
+      await page.locator('.auth-signed-in button').first().click();
+      await page.locator('.auth-entry > button').first().waitFor({ state: 'visible' });
+      const renewed = await signIn(page, api.controlPort, api.controlToken, phone);
+      if (renewed.userId !== identity.userId) throw new Error('gap_fill_logout_login_changed_traveler');
+      csrf = renewed.csrfToken;
+      const reopenWait = page.waitForResponse(response => new URL(response.url()).pathname === '/api/v1/conversations'
+        && response.request().method() === 'GET');
+      await page.locator('.trip-history-heading button').click();
+      await reopenWait;
+      await page.locator(`.history-trip[data-trip-id="${trip.trip_id}"] button`).first().click();
+      await page.locator('#itinerary-day-15').waitFor({ state: 'visible' });
+      const reloginPlan = await requestBrowserJson(page, `/api/v1/itineraries/${created.itinerary_id}`,
+        'GET', undefined, undefined, trace);
+      if (reloginPlan.revision !== 2 || reloginPlan.supplemental_stops?.[0]?.source_kind !== 'ai_model_unverified'
+        || reloginPlan.combined_stops?.filter(stop => stop.source_kind === 'catalogue_published').length !== 4
+        || !reloginPlan.combined_stops.some(stop => stop.source_kind === 'ai_model_unverified'
+          && stop.verification_status === 'unverified')) {
+        throw new Error('gap_fill_ai_provenance_not_preserved_after_relogin');
+      }
+      gapFillAcceptance.reloginProvenancePreserved = true;
+    }
+
     await page.reload({ waitUntil: 'domcontentloaded' });
     const restoreWait = page.waitForResponse(response =>
       new URL(response.url()).pathname === '/api/v1/conversations'
       && response.request().method() === 'GET');
     await page.locator('.trip-history-heading button').click();
     await restoreWait;
-    await page.getByRole('button', { name: requestText, exact: true }).click();
+    await page.locator(`.history-trip[data-trip-id="${trip.trip_id}"] button`).first().click();
     await page.locator('#itinerary-day-15').waitFor({ state: 'visible' });
-    if (await page.locator('.saved-stop').count() !== 4
-        || await page.locator('.unplanned-day').count() !== 13) {
-      throw new Error('qa_real_geo_plan_not_reopened_in_pwa');
+    const aiProvenanceLabel = {
+      'fa-IR': '\u067e\u06cc\u0634\u0646\u0647\u0627\u062f \u062f\u0627\u0646\u0634 \u0647\u0648\u0634 \u0645\u0635\u0646\u0648\u0639\u06cc \u2014 \u062a\u0623\u06cc\u06cc\u062f\u0646\u0634\u062f\u0647',
+      'en-US': 'AI-generated suggestion \u2014 unverified',
+      ar: '\u0627\u0642\u062a\u0631\u0627\u062d \u0645\u0648\u0644\u0651\u062f \u0628\u0627\u0644\u0630\u0643\u0627\u0621 \u0627\u0644\u0627\u0635\u0637\u0646\u0627\u0639\u064a \u2014 \u063a\u064a\u0631 \u0645\u0648\u062b\u0642',
+    }[locale];
+    const reopenedUiCounts = {
+      catalogueStops: await page.locator('.saved-stop:not(.supplemental-stop)').count(),
+      supplementalStops: await page.locator('.supplemental-stop').count(),
+      unplannedDays: await page.locator('.unplanned-day').count(),
+      aiLabelVisible: (await page.locator('.supplemental-stop').textContent())?.includes(aiProvenanceLabel) ?? false,
+    };
+    if (reopenedUiCounts.catalogueStops !== 4
+        || reopenedUiCounts.unplannedDays !== (gapFillAcceptance ? 12 : 13)
+        || (gapFillAcceptance && (reopenedUiCounts.supplementalStops !== 1 || !reopenedUiCounts.aiLabelVisible))) {
+      throw new Error(`qa_real_geo_plan_not_reopened_catalogue_${reopenedUiCounts.catalogueStops}_supplemental_${reopenedUiCounts.supplementalStops}_unplanned_${reopenedUiCounts.unplannedDays}_ai_label_${reopenedUiCounts.aiLabelVisible}`);
     }
     await page.locator('#stop-day-' + created.stops[0].recommendation_id).selectOption('5');
     await page.locator('.saved-stop').nth(1).locator('.stop-actions button').last().click();
     const localeDir = resolve(artifactRoot, locale);
     mkdirSync(localeDir, { recursive: true });
+    await sanitizeAndCapture(page, resolve(localeDir, 'qa-real-geo-desktop-' + locale + '.png'),
+      locale, 1440, 1000);
     await sanitizeAndCapture(page, resolve(localeDir, 'qa-real-geo-' + locale + '.png'),
       locale, 390, 844);
     const editPath = '/api/v1/itineraries/' + created.itinerary_id;
@@ -2577,16 +2787,41 @@ async function runGeoCatalogueLocale(browser, api, locale, audit, artifactRoot) 
     await page.locator('.saved-itinerary > button').last().click();
     const editResponse = await editWait;
     const saved = await editResponse.json();
-    if (editResponse.status() !== 200 || saved.revision !== 2 || saved.stops?.length !== 3) {
+    if (editResponse.status() !== 200 || saved.revision !== (gapFillAcceptance ? 3 : 2)
+        || saved.stops?.length !== 3 || saved.supplemental_stops?.length !== (gapFillAcceptance ? 1 : 0)
+        || (gapFillAcceptance && saved.supplemental_stops?.[0]?.source_kind !== 'ai_model_unverified')) {
       throw new Error('qa_real_geo_plan_edit_not_saved');
     }
     const reopened = await requestBrowserJson(page, editPath, 'GET', undefined, undefined, trace);
     assertNoInventedSchedule(reopened, { coordinateAware: true });
-    if (reopened.revision !== 2 || reopened.day_count !== 15
-        || reopened.stops?.length !== 3 || reopened.unplanned_days?.length !== 12) {
-      throw new Error('qa_real_geo_plan_reopen_mismatch');
+    if (reopened.revision !== (gapFillAcceptance ? 3 : 2) || reopened.day_count !== 15
+        || reopened.stops?.length !== 3 || reopened.unplanned_days?.length !== (gapFillAcceptance ? 11 : 12)
+        || (gapFillAcceptance && reopened.supplemental_stops?.[0]?.source_kind !== 'ai_model_unverified')) {
+      throw new Error(`qa_real_geo_plan_reopen_mismatch_revision_${reopened.revision}_days_${reopened.day_count}_catalogue_${reopened.stops?.length}_supplemental_${reopened.supplemental_stops?.length}_unplanned_${reopened.unplanned_days?.length}_source_${reopened.supplemental_stops?.[0]?.source_kind ?? 'none'}`);
     }
     trace.push({ method: 'PUT', path: editPath, status: 200 });
+    let companySharing = null;
+    if (gapFillAcceptance) {
+      const companyContext = await browser.newContext({ locale: 'en-US' });
+      const companyPage = await companyContext.newPage();
+      const companyPhone = syntheticPhone();
+      reportResponseWaitCallsite(companyPage);
+      await attachBrowserGuards(companyPage, audit);
+      try {
+        await companyPage.goto(webOrigin, { waitUntil: 'domcontentloaded' });
+        const companyIdentity = await signIn(companyPage, api.controlPort, api.controlToken, companyPhone);
+        companySharing = await verifyMixedItineraryCompanyRevision(page, companyPage, api, locale, {
+          itineraryId: created.itinerary_id, fixtureTripId: trip.trip_id, travelerCsrfToken: csrf,
+          expectManualStop: false,
+        }, companyPhone, companyIdentity.userId);
+        if (companySharing.initialRevision.aiUnverifiedStops !== 1) {
+          throw new Error('gap_fill_company_snapshot_missing_ai_provenance');
+        }
+        gapFillAcceptance.companySnapshotProvenance = true;
+      } finally {
+        await companyContext.close();
+      }
+    }
     await requestBrowserJson(page, '/api/v1/conversations/' + conversationId, 'DELETE', csrf);
     return {
       locale, mode: browseScenario ? 'canonical_Fars_browse_and_explicit_review_disposable_QA'
@@ -2594,7 +2829,9 @@ async function runGeoCatalogueLocale(browser, api, locale, audit, artifactRoot) 
       canonicalKeys: keys, coordinatesRoles: roles,
       dayCount: 15, cityDay, regionalDay,
       initialStops: 4, finalStops: 3,
-      initialUnplannedDays: 13, finalUnplannedDays: 12,
+      initialUnplannedDays: 13, finalUnplannedDays: gapFillAcceptance ? 11 : 12,
+      gapFillAcceptance,
+      companySharing,
       saveEditReopen: true, verifiedEntrance: false, verifiedRoadETA: false,
       apiTrace: trace.filter(row => /recommendations|itineraries/.test(row.path)),
     };
@@ -4454,7 +4691,8 @@ async function main() {
         locales: results,
         screenshots: results.map(result => ({
           locale: result.locale, kind: 'disposable QA canonical-place itinerary',
-          path: result.locale + '/qa-real-geo-' + result.locale + '.png',
+          mobile: result.locale + '/qa-real-geo-' + result.locale + '.png',
+          desktop: result.locale + '/qa-real-geo-desktop-' + result.locale + '.png',
         })),
         audit: { externalRequestsBlocked: audit.externalRequests,
           successfulExternalResponses: 0, pageErrors: 0 },

@@ -6,13 +6,14 @@ param(
   [ValidateSet('simulated','lm_studio','remote_vllm','forced_outage','mixed_itinerary')][string]$ChatProvider = 'simulated',
   [string]$ChatEndpoint,
   [string]$ChatModel,
-  [ValidateRange(1024,65535)][int]$ChatLoopbackPort = 1234
+  [ValidateRange(1024,65535)][int]$ChatLoopbackPort = 1234,
+  [switch]$GapFillAcceptance
 )
 $ErrorActionPreference = 'Stop'
 $ProjectRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $Runner = Join-Path $ProjectRoot 'engineering\database-prep\scripts\Start-Disposable-Mvp-E2E.ps1'
 $container = $null
-$keys = @('DATABASE_PASSWORD','AUTH_INTEGRATION_TESTS','AUTH_TEST_DATABASE_HOST','AUTH_TEST_DATABASE_PORT','AUTH_TEST_DATABASE_NAME','AUTH_TEST_DATABASE_USER','AUTH_TEST_DATABASE_PASSWORD','AUTH_TEST_DATABASE_OWNER_PASSWORD','AUTH_TEST_DATABASE_MARKER','AI_TOURISM_MVP_E2E_CONTAINER','RAHGARD_NATIONAL_CATALOGUE_E2E','RAHGARD_MIXED_ITINERARY_E2E','RAHGARD_OWNER_ARCHIVE_PATH','RAHGARD_REAL_CHAT_PROVIDER','RAHGARD_REAL_CHAT_ENDPOINT','RAHGARD_REAL_CHAT_MODEL','RAHGARD_REAL_CHAT_TOKEN','RAHGARD_REAL_CHAT_LOOPBACK_HTTP_PORT','ASSISTANT_INTEGRATION_TESTS','TOURISM_RAG_ENABLED','RAHGARD_PLATFORM_MFA_POSTGRES_TESTS')
+$keys = @('DATABASE_PASSWORD','AUTH_INTEGRATION_TESTS','AUTH_TEST_DATABASE_HOST','AUTH_TEST_DATABASE_PORT','AUTH_TEST_DATABASE_NAME','AUTH_TEST_DATABASE_USER','AUTH_TEST_DATABASE_PASSWORD','AUTH_TEST_DATABASE_OWNER_PASSWORD','AUTH_TEST_DATABASE_MARKER','AI_TOURISM_MVP_E2E_CONTAINER','RAHGARD_NATIONAL_CATALOGUE_E2E','RAHGARD_MIXED_ITINERARY_E2E','RAHGARD_GAP_FILL_E2E','RAHGARD_REAL_GEO_E2E','RAHGARD_RUN_GEO_QA','RAHGARD_OWNER_ARCHIVE_PATH','RAHGARD_REAL_CHAT_PROVIDER','RAHGARD_REAL_CHAT_ENDPOINT','RAHGARD_REAL_CHAT_MODEL','RAHGARD_REAL_CHAT_TOKEN','RAHGARD_REAL_CHAT_LOOPBACK_HTTP_PORT','ASSISTANT_INTEGRATION_TESTS','TOURISM_RAG_ENABLED','RAHGARD_PLATFORM_MFA_POSTGRES_TESTS')
 $before = @{}; foreach ($key in $keys) { $before[$key] = [Environment]::GetEnvironmentVariable($key,'Process') }
 if ($ChatProvider -eq 'simulated') {
   if (-not $ArchivePath) { throw 'Simulated national-catalogue mode requires the audited archive path.' }
@@ -144,21 +145,36 @@ GRANT UPDATE(status,updated_at) ON knowledge.destinations TO rahgard_pilot_geo_e
   try { $markerHash = [BitConverter]::ToString($markerHasher.ComputeHash([Text.Encoding]::ASCII.GetBytes($marker))).Replace('-','').ToLowerInvariant() }
   finally { $markerHasher.Dispose() }
   $qaDecisionHash = 'a' * 64
-  if ($ChatProvider -ne 'mixed_itinerary') {
+  if ($ChatProvider -ne 'mixed_itinerary' -or $GapFillAcceptance) {
   $authorizeGeo = @'
 \set ON_ERROR_STOP on
 \getenv marker_hash RAHGARD_TEST_MARKER_HASH
 \getenv decision_hash RAHGARD_TEST_DECISION_HASH
 GRANT EXECUTE ON FUNCTION operations.apply_private_geo_approval(TEXT,TEXT,TEXT,TEXT,TEXT,TIMESTAMPTZ) TO rahgard_pilot_geo_publisher;
+WITH allowed(destination_key, source_url, coordinate_role) AS (VALUES
+    ('shiraz-hafezieh-v1','https://en.wikipedia.org/wiki/Tomb_of_Hafez','representative_point'),
+    ('shiraz-eram-garden-v1','https://en.wikipedia.org/wiki/Eram_Garden','representative_point'),
+    ('shiraz-vakil-bazaar-v1','https://en.wikipedia.org/wiki/Vakil_Bazaar','representative_point'),
+    ('unesco-persepolis-v1','https://whc.unesco.org/en/list/114/maps/','property_reference')
+)
 INSERT INTO operations.private_pilot_geo_authorizations
     (destination_key, decision_sha256, marker_sha256, canonical_name, destination_type,
      province_name, city_name, latitude, longitude, coordinate_role, source_url,
      reviewer, approval_reference, reviewed_at, expires_at)
-SELECT destination_key, :'decision_hash', :'marker_hash', canonical_name, destination_type,
-       province_name, city_name, latitude, longitude, 'property_reference',
-       'https://whc.unesco.org/en/list/114/maps/', 'QA_ONLY', 'ISOLATED_TEST_ONLY',
+SELECT d.destination_key, :'decision_hash', :'marker_hash', d.canonical_name, d.destination_type,
+       d.province_name, d.city_name, d.latitude, d.longitude, a.coordinate_role,
+       a.source_url, 'QA_ONLY', 'ISOLATED_TEST_ONLY',
        '2000-01-01T00:00:00Z'::timestamptz, now() + interval '30 minutes'
-FROM knowledge.destinations WHERE destination_key='unesco-persepolis-v1';
+FROM allowed a JOIN knowledge.destinations d USING (destination_key)
+WHERE d.status IN ('needs_review','active') AND d.coordinate_role=a.coordinate_role
+  AND EXISTS (
+      SELECT 1 FROM knowledge.destination_sources ds
+      JOIN knowledge.knowledge_sources s ON s.source_id=ds.source_id
+      WHERE ds.destination_id=d.destination_id AND s.url=a.source_url
+        AND s.verification_status='verified' AND s.is_synthetic=FALSE
+        AND (ds.valid_from IS NULL OR ds.valid_from<=now())
+        AND (ds.valid_until IS NULL OR ds.valid_until>=now())
+  );
 '@
   $authorizeGeo | & docker exec -i -e "PGPASSWORD=$ddlPassword" -e "RAHGARD_TEST_MARKER_HASH=$markerHash" -e "RAHGARD_TEST_DECISION_HASH=$qaDecisionHash" $container psql -h 127.0.0.1 -X -v ON_ERROR_STOP=1 -q -U rahgard_pilot_ddl_owner -d $migrationTarget
   if ($LASTEXITCODE -ne 0) { throw 'Could not establish the isolated QA-only owner-approved Persepolis prerequisite.' }
@@ -166,11 +182,16 @@ FROM knowledge.destinations WHERE destination_key='unesco-persepolis-v1';
 \set ON_ERROR_STOP on
 \getenv marker_hash RAHGARD_TEST_MARKER_HASH
 \getenv decision_hash RAHGARD_TEST_DECISION_HASH
-SELECT operations.apply_private_geo_approval('unesco-persepolis-v1', :'decision_hash', :'marker_hash',
-    'QA_ONLY', 'ISOLATED_TEST_ONLY', '2000-01-01T00:00:00Z'::timestamptz);
+SELECT operations.apply_private_geo_approval('shiraz-hafezieh-v1', :'decision_hash', :'marker_hash', 'QA_ONLY', 'ISOLATED_TEST_ONLY', '2000-01-01T00:00:00Z'::timestamptz);
+SELECT operations.apply_private_geo_approval('shiraz-eram-garden-v1', :'decision_hash', :'marker_hash', 'QA_ONLY', 'ISOLATED_TEST_ONLY', '2000-01-01T00:00:00Z'::timestamptz);
+SELECT operations.apply_private_geo_approval('shiraz-vakil-bazaar-v1', :'decision_hash', :'marker_hash', 'QA_ONLY', 'ISOLATED_TEST_ONLY', '2000-01-01T00:00:00Z'::timestamptz);
+SELECT operations.apply_private_geo_approval('unesco-persepolis-v1', :'decision_hash', :'marker_hash', 'QA_ONLY', 'ISOLATED_TEST_ONLY', '2000-01-01T00:00:00Z'::timestamptz);
 '@
   $publishedBase = $publishGeo | & docker exec -i -e "PGPASSWORD=$publisherPassword" -e "RAHGARD_TEST_MARKER_HASH=$markerHash" -e "RAHGARD_TEST_DECISION_HASH=$qaDecisionHash" $container psql -h 127.0.0.1 -X -q -A -t -v ON_ERROR_STOP=1 -U rahgard_pilot_geo_publisher -d $migrationTarget
-  if ($LASTEXITCODE -ne 0 -or ($publishedBase | Out-String).Trim() -ne 't') { throw 'Isolated owner-approved Persepolis activation failed.' }
+  $publishedResults = @($publishedBase | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_ -ne '' })
+  if ($LASTEXITCODE -ne 0 -or $publishedResults.Count -ne 4 -or @($publishedResults | Where-Object { $_ -ne 't' }).Count -ne 0) {
+    throw 'Isolated owner-approved canonical geo fixture activation failed.'
+  }
   }
   # Exercise the server-authoritative Owner/Provider schema branch. Migrations
   # 0014/0015 are the separate local-owner/local-provider implementation and
@@ -284,6 +305,11 @@ SELECT operations.apply_private_geo_approval('unesco-persepolis-v1', :'decision_
   $h31 = Apply '031_mixed_itinerary_provenance' 'engineering/pilot/sql/031_mixed_itinerary_provenance.sql' 'ai_tourism_owner' $env:AUTH_TEST_DATABASE_OWNER_PASSWORD @{ RAHGARD_PILOT_MIGRATION_0030_SHA256=$h30Expected; RAHGARD_PILOT_MIGRATION_0031_SHA256=$h31Expected }
   $migration31Assertions = (Psql $migrationTarget "SELECT (SELECT sha256 FROM system.schema_migrations WHERE migration_id='0031_mixed_itinerary_provenance')='$h31Expected', (SELECT count(*)=30 FROM system.schema_migrations), (SELECT max(migration_id)='0031_mixed_itinerary_provenance' FROM system.schema_migrations), (SELECT count(*)=1 FROM pg_attribute WHERE attrelid='travel.itineraries'::regclass AND attname='supplemental_stops' AND NOT attisdropped), (SELECT count(*)=1 FROM pg_attribute WHERE attrelid='travel.itinerary_stops'::regclass AND attname='source_snapshot' AND NOT attisdropped), has_function_privilege('ai_tourism_app','travel.valid_supplemental_itinerary_stops(jsonb,integer)','EXECUTE'), (SELECT count(*)=1 FROM pg_trigger WHERE tgrelid='travel.itineraries'::regclass AND tgname='trg_mixed_itinerary_stop_positions' AND tgenabled='O')") | Out-String
   if (($migration31Assertions -join '').Trim() -ne 't|t|t|t|t|t|t') { throw "Migration 0031 assertions failed (mixed itinerary schema and constraints): $migration31Assertions" }
+  $h32File = Join-Path $ProjectRoot 'engineering/pilot/sql/032_ai_gap_fill_proposals.sql'
+  $h32Expected = (Get-FileHash -LiteralPath $h32File -Algorithm SHA256).Hash.ToLowerInvariant()
+  $h32 = Apply '032_ai_gap_fill_proposals' 'engineering/pilot/sql/032_ai_gap_fill_proposals.sql' 'ai_tourism_owner' $env:AUTH_TEST_DATABASE_OWNER_PASSWORD @{ RAHGARD_PILOT_MIGRATION_0031_SHA256=$h31Expected; RAHGARD_PILOT_MIGRATION_0032_SHA256=$h32Expected }
+  $migration32Assertions = (Psql $migrationTarget "SELECT (SELECT sha256 FROM system.schema_migrations WHERE migration_id='0032_ai_gap_fill_proposals')='$h32Expected', (SELECT count(*)=31 FROM system.schema_migrations), (SELECT max(migration_id)='0032_ai_gap_fill_proposals' FROM system.schema_migrations), (SELECT relrowsecurity AND relforcerowsecurity FROM pg_class WHERE oid='travel.itinerary_gap_fill_proposals'::regclass), (SELECT relrowsecurity AND relforcerowsecurity FROM pg_class WHERE oid='travel.itinerary_gap_fill_attempts'::regclass), has_table_privilege('ai_tourism_app','travel.itinerary_gap_fill_proposals','SELECT'), has_table_privilege('ai_tourism_app','travel.itinerary_gap_fill_attempts','INSERT'), has_function_privilege('ai_tourism_app','travel.valid_supplemental_itinerary_stops(jsonb,integer)','EXECUTE')") | Out-String
+  if (($migration32Assertions -join '').Trim() -ne 't|t|t|t|t|t|t|t') { throw "Migration 0032 assertions failed (proposal isolation, schema and provenance): $migration32Assertions" }
   # Evaluate the real admin capability query as the least-privilege app role
   # before starting Chromium. This exposes the PostgreSQL SQLSTATE for a
   # database permission regression that the HTTP boundary intentionally maps
@@ -322,20 +348,29 @@ ROLLBACK;
     if ($ChatProvider -ne 'mixed_itinerary') { $env:RAHGARD_REAL_CHAT_PROVIDER = $ChatProvider }
     if ($ChatProvider -in @('forced_outage','mixed_itinerary')) { $env:RAHGARD_MIXED_ITINERARY_E2E = '1' }
   }
+  if ($GapFillAcceptance) {
+    if ($ChatProvider -ne 'mixed_itinerary') { throw 'Simulated G2-B acceptance requires -ChatProvider mixed_itinerary.' }
+    $env:RAHGARD_GAP_FILL_E2E = '1'
+    $env:RAHGARD_REAL_GEO_E2E = '1'
+    $env:RAHGARD_RUN_GEO_QA = '1'
+  }
   Push-Location (Join-Path $ProjectRoot 'frontend')
   try { node scripts/traveler-e2e.mjs; if ($LASTEXITCODE -ne 0) { throw 'National-catalogue browser acceptance failed.' } }
   finally { Pop-Location }
   if ($ChatProvider -eq 'simulated') {
-    Write-Host "PASS: full app migrations 0013-0031 without legacy 0014/0015 (ledger rows=$migrationCount) and authenticated national-catalogue Chromium journey completed in isolated PG17." -ForegroundColor Green
+    Write-Host "PASS: full app migrations 0013-0032 without legacy 0014/0015 (ledger rows=$migrationCount) and authenticated national-catalogue Chromium journey completed in isolated PG17." -ForegroundColor Green
   }
   elseif ($ChatProvider -eq 'forced_outage') {
-    Write-Host "PASS: production Chat adapter failure and deterministic fallback were exercised through authenticated Chromium/FastAPI on disposable PG17 through 0031 (without legacy 0014/0015; ledger rows=$migrationCount)." -ForegroundColor Green
+    Write-Host "PASS: production Chat adapter failure and deterministic fallback were exercised through authenticated Chromium/FastAPI on disposable PG17 through 0032 (without legacy 0014/0015; ledger rows=$migrationCount)." -ForegroundColor Green
   }
   elseif ($ChatProvider -eq 'mixed_itinerary') {
-    Write-Host "PASS: authenticated traveler, mixed itinerary and company-share revision Chromium journey completed with simulated Chat on disposable PG17 through 0031 (without legacy 0014/0015; ledger rows=$migrationCount)." -ForegroundColor Green
+    Write-Host "PASS: authenticated traveler, mixed itinerary and company-share revision Chromium journey completed with simulated Chat on disposable PG17 through 0032 (without legacy 0014/0015; ledger rows=$migrationCount)." -ForegroundColor Green
   }
   else {
-    Write-Host "PASS: authenticated real-provider Chromium journey via $ChatProvider completed on disposable PG17 through migration 0031 (without legacy 0014/0015; ledger rows=$migrationCount); no persistent database or VPS was used." -ForegroundColor Green
+    Write-Host "PASS: authenticated real-provider Chromium journey via $ChatProvider completed on disposable PG17 through migration 0032 (without legacy 0014/0015; ledger rows=$migrationCount); no persistent database or VPS was used." -ForegroundColor Green
+  }
+  if ($GapFillAcceptance) {
+    Write-Host 'PASS: G2-B ran through actual FastAPI/PostgreSQL 17/Chromium with an isolated simulated route. This is contract/persistence acceptance, not live model inference.' -ForegroundColor Yellow
   }
 }
 finally {

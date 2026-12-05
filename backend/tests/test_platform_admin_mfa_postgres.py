@@ -72,6 +72,7 @@ def _identity():
                 "0029_server_operator_owner_bootstrap",
                 "0030_server_operator_provider_admin_grant",
                 "0031_mixed_itinerary_provenance",
+                "0032_ai_gap_fill_proposals",
             }):
         pytest.fail("disposable_database_identity_or_migration_guard_rejected")
     return base, app_password, owner_password

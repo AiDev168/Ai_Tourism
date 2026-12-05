@@ -514,8 +514,13 @@ class SupplementalStopResponse(StrictModel):
     day_number: StrictInt = Field(ge=1, le=365)
     stop_order: StrictInt = Field(ge=1, le=50)
     notes_by_locale: dict[str, str]
-    source_kind: Literal["traveler_entered"] = "traveler_entered"
+    source_kind: Literal["traveler_entered", "ai_model_unverified"] = "traveler_entered"
     verification_status: Literal["unverified"] = "unverified"
+    city_or_area: str | None = None
+    fit_explanation: str | None = None
+    suggested_activity: str | None = None
+    approximate_visit_minutes: StrictInt | None = Field(default=None, ge=15, le=720)
+    generation_proposal_id: UUID | None = None
 
 
 class CombinedItineraryStopResponse(StrictModel):
@@ -523,7 +528,7 @@ class CombinedItineraryStopResponse(StrictModel):
     stop_type: Literal["catalogue", "supplemental"]
     day_number: StrictInt = Field(ge=1, le=365)
     stop_order: StrictInt = Field(ge=1, le=50)
-    source_kind: Literal["catalogue_published", "traveler_entered"]
+    source_kind: Literal["catalogue_published", "traveler_entered", "ai_model_unverified"]
     name: str
     verification_status: Literal["published_identity_not_operationally_verified", "withdrawn", "unavailable", "legacy_snapshot_missing", "unverified"]
     destination_id: str | None = None
@@ -562,6 +567,51 @@ class ItineraryResponse(StrictModel):
         expected_status = "partial" if expected_unplanned else "complete"
         if self.status != expected_status:
             raise ValueError("itinerary status must match day coverage")
+        return self
+
+
+class GapFillCandidateResponse(StrictModel):
+    candidate_id: UUID
+    day_number: StrictInt = Field(ge=1, le=365)
+    name: str = Field(min_length=1, max_length=100)
+    city_or_area: str | None = None
+    fit_explanation: str = Field(min_length=1, max_length=240)
+    suggested_activity: str = Field(min_length=1, max_length=240)
+    approximate_visit_minutes: StrictInt | None = Field(default=None, ge=15, le=720)
+    source_kind: Literal["ai_model_unverified"] = "ai_model_unverified"
+    verification_status: Literal["unverified"] = "unverified"
+
+
+class GapFillProposalDay(StrictModel):
+    day_number: StrictInt = Field(ge=1, le=365)
+    alternatives: list[GapFillCandidateResponse] = Field(max_length=2)
+
+
+class GapFillProposalResponse(StrictModel):
+    proposal_id: UUID
+    itinerary_id: UUID
+    itinerary_revision: StrictInt = Field(ge=1)
+    trip_profile_version: StrictInt = Field(ge=1)
+    recommendation_request_id: UUID
+    generated_at: datetime
+    expires_at: datetime
+    status: Literal["pending", "accepted", "discarded", "expired"]
+    days: list[GapFillProposalDay] = Field(max_length=15)
+
+
+class AcceptGapFillProposalRequest(StrictModel):
+    candidate_ids: list[UUID] = Field(min_length=1, max_length=15)
+    rejected_candidate_ids: list[UUID] = Field(default_factory=list, max_length=30)
+    expected_itinerary_revision: StrictInt = Field(ge=1)
+    expected_trip_profile_version: StrictInt = Field(ge=1)
+
+    @model_validator(mode="after")
+    def unique_candidates(self) -> "AcceptGapFillProposalRequest":
+        if len(set(self.candidate_ids)) != len(self.candidate_ids):
+            raise ValueError("candidate IDs must be unique")
+        if (len(set(self.rejected_candidate_ids)) != len(self.rejected_candidate_ids)
+                or set(self.candidate_ids).intersection(self.rejected_candidate_ids)):
+            raise ValueError("accepted and rejected candidate IDs must be distinct")
         return self
 
 

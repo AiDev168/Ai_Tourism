@@ -54,6 +54,53 @@ def current_0030_migration_blobs(sha: str) -> dict[int, tuple[str, bytes]]:
     return _migration_blobs(sha, (*CURRENT_BASE_NUMBERS[1:], *range(24, 32)))
 
 
+def current_0031_migration_blobs(sha: str) -> dict[int, tuple[str, bytes]]:
+    """Exact production-current 0031 baseline plus proposed 0032."""
+    return _migration_blobs(sha, (*CURRENT_BASE_NUMBERS[1:], *range(24, 33)))
+
+
+def check_current_0031_snapshot(manifest: dict, sha: str) -> dict:
+    """Validate the live 0031 baseline and return the exact 0032 checksum."""
+    vps = manifest["vps"]
+    database = vps["database"]
+    release = vps["release_commit"]
+    if not (
+        database["name"] == "rahgard_pilot_vps_staging"
+        and database["volume"] == "rahgard_staging_pgdata"
+        and database["marker_matches_protected_host_state"] is True
+        and database["postgresql"].split(".")[0] == "17"
+        and re.fullmatch(r"[0-9a-f]{40}", release)
+        and vps["api_image"] == f"rahgard-api:{release}"
+        and vps["web_image"] == f"rahgard-web:{release}"
+    ):
+        raise ValueError("Current 0031 snapshot identity or runtime image pair is inconsistent")
+    required_counts = {"users", "sessions", "trips", "conversations", "itineraries", "organizations",
+                       "published_destinations"}
+    counts = database["aggregate_counts"]
+    if set(counts) != required_counts or any(type(value) is not int or value < 0 for value in counts.values()):
+        raise ValueError("Current VPS aggregate snapshot is incomplete or invalid")
+    migrations = current_0031_migration_blobs(sha)
+    expected_numbers = (*CURRENT_BASE_NUMBERS, *range(24, 32))
+    ledger = database["migration_ledger"]
+    if len(ledger) != 30 or [row["migration_id"] for row in ledger] != [migrations[n][0] for n in expected_numbers]:
+        raise ValueError("Current VPS ledger is not the exact known 0031 baseline")
+    historical_crlf = []
+    for number, row in zip(expected_numbers, ledger, strict=True):
+        migration_id, source = migrations[number]
+        lf = source.replace(b"\r\n", b"\n")
+        if b"\r" in lf:
+            raise ValueError(f"Unsupported SQL line endings for {migration_id}")
+        if row["sha256"] == hashlib.sha256(source).hexdigest():
+            continue
+        if row["sha256"] != hashlib.sha256(lf.replace(b"\n", b"\r\n")).hexdigest():
+            raise ValueError(f"Current ledger checksum differs for {migration_id}")
+        historical_crlf.append(migration_id)
+    migration_id, source = migrations[32]
+    return {"source_sha": sha, "verified_base_entries": len(ledger),
+            "historical_crlf_entries": historical_crlf,
+            "pending": [{"id": migration_id, "sha256": hashlib.sha256(source).hexdigest()}]}
+
+
 def check_current_0030_snapshot(manifest: dict, sha: str) -> dict:
     """Validate the known live 29-row ledger ending at migration 0030."""
     vps = manifest["vps"]
