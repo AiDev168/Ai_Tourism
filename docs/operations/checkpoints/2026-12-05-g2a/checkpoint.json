@@ -1,0 +1,73 @@
+{
+  "schema_version": 1,
+  "checkpoint_id": "RAHGARD-CP-2026-12-05-G2A",
+  "date": "2026-12-05",
+  "repository": "AiDev168/Ai_Tourism",
+  "code": {
+    "sha": "0065497182c3cfb3adfe3f948cea18cd9ad359da",
+    "tree_sha": "35fa4472a817c8130e6854d555c68fe33d007ea7",
+    "stable_branch": "stable/rahgard-g2a-20261202",
+    "checkpoint_branch": "checkpoint/rahgard-2026-12-05-g2a",
+    "documentation_branch": "docs/rahgard-checkpoint-2026-12-05",
+    "development_branch": "feat/rahgard-unified-travel-v2",
+    "preserved_development_sha": "f309f55af24df206f4ce51772f7f629b4e6aecc8",
+    "checkpoint_ref_policy": "do not move; full SHA authoritative",
+    "github_verified": true
+  },
+  "runtime_reported": {
+    "windows_sha": "0065497182c3cfb3adfe3f948cea18cd9ad359da",
+    "vps_release_sha": "0065497182c3cfb3adfe3f948cea18cd9ad359da",
+    "api_release_sha": "0065497182c3cfb3adfe3f948cea18cd9ad359da",
+    "web_release_sha": "0065497182c3cfb3adfe3f948cea18cd9ad359da",
+    "service_health": {
+      "api": "healthy",
+      "web": "healthy",
+      "postgres": "healthy"
+    },
+    "public_url": "https://hinaa.ir/",
+    "manifest_http_status": 200,
+    "model": {
+      "id": "TaHa1_VL",
+      "revision": "5cb86b1f-cd20-4d8b-9ce0-15f4ef911443",
+      "generation": 1
+    },
+    "database": {
+      "name": "rahgard_pilot_vps_staging",
+      "version": "17.11",
+      "volume": "rahgard_staging_pgdata",
+      "last_migration": "0031_mixed_itinerary_provenance",
+      "reported_ledger_rows": 31,
+      "expected_ledger_rows": 30,
+      "ledger_reconciliation": "OPEN_READ_ONLY",
+      "counts": {
+        "users": 26,
+        "sessions": 55,
+        "trips": 22,
+        "conversations": 22,
+        "itineraries": 1,
+        "organizations": 1,
+        "published_destinations": 0
+      }
+    },
+    "independent_live_verification": false
+  },
+  "evidence": {
+    "ci_run": 46836271056,
+    "image_build_run": 46836278287,
+    "browser_acceptance": "docs/operations/evidence/issue27/g2a-mixed-itinerary-browser-2026-12-02.json",
+    "migration_rehearsal": "docs/operations/evidence/issue27/g2a-0031-rehearsal-46f1f6d.json",
+    "historical_rehearsal_0031_sha256": "e42f3b6cc40f380b970d8b9cc70b97f8bf4947f5e6159987bc9813a3403bad2b",
+    "g2b_ci_run": 47485101229,
+    "g2b_image_build_run": 47485311833,
+    "g2b_release_status": "SUSPENDED_NOT_DEPLOYED"
+  },
+  "recovery": {
+    "code_checkpoint": "CREATED",
+    "exact_checkpoint_database_backup": "NOT_CREATED_OR_VERIFIED_IN_THIS_ACTION",
+    "runtime_image_binary_digests": "NOT_VERIFIED_IN_THIS_ACTION",
+    "full_portable_snapshot": "NOT_CREATED_OR_VERIFIED_IN_THIS_ACTION",
+    "live_operations_authorized": false,
+    "old_code_after_ai_unverified_writes": "PROHIBITED_WITHOUT_VERIFIED_COMPATIBILITY",
+    "no_force_push_or_reset": true
+  }
+}
