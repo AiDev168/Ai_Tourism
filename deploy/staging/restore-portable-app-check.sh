@@ -169,15 +169,20 @@ done
 
 # Keep credential files mounted read-only. The application entrypoint consumes
 # them server-side and never returns them or places them in request logs.
+# Match the stable Settings authentication contract with a reserved .invalid
+# HTTPS origin. The shared isolated network namespace has no public interface;
+# email signup, SMS, local owner, managed inference and legacy chat stay off.
 api_mounts=(--mount "type=volume,src=$secret_volume,dst=/run/secrets,readonly")
 api_env=(-e APP_ENV=staging -e APP_HOST=0.0.0.0 -e APP_PORT=8000 -e LOG_LEVEL=WARNING \
   -e DATABASE_HOST=127.0.0.1 -e DATABASE_PORT=5432 -e DATABASE_NAME="$target_db" \
   -e DATABASE_USER=ai_tourism_app -e DATABASE_CONNECT_TIMEOUT_SECONDS=3 \
   -e AUTH_ENABLED=true -e AUTH_SMS_ADAPTER=disabled -e AUTH_LOCAL_OWNER_ENABLED=false \
-  -e STAGING_AUTH_ENABLED=false -e STAGING_PUBLIC_HOST=restore.invalid \
+  -e STAGING_AUTH_ENABLED=true -e STAGING_EMAIL_SIGNUP_ENABLED=false \
+  -e STAGING_PUBLIC_HOST=restore.invalid \
   -e AUTH_ALLOWED_ORIGINS=https://restore.invalid -e AUTH_COOKIE_SECURE=true \
+  -e AUTH_SESSION_IDLE_SECONDS=1800 -e AUTH_SESSION_ABSOLUTE_SECONDS=43200 \
   -e INTERNAL_CHAT_ENABLED=false -e TOURISM_RAG_ENABLED=false \
-  -e AI_PROVIDER_ADMIN_ENABLED="$provider_status")
+  -e AI_PROVIDER_MANAGED_CHAT_ENABLED=false -e AI_PROVIDER_ADMIN_ENABLED="$provider_status")
 if [[ "$mfa_status" == mfa_enabled ]]; then
   api_mounts+=(--mount "type=volume,src=$admin_volume,dst=/run/rahgard-admin-secrets,readonly")
   api_env+=(-e PLATFORM_ADMIN_MFA_ENCRYPTION_KEY_FILE=/run/rahgard-admin-secrets/platform_admin_mfa_encryption_key_hex \
