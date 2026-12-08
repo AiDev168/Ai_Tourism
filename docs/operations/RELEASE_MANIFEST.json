@@ -1,0 +1,59 @@
+{
+  "schema_version": 1,
+  "record_date": "2026-12-08",
+  "checkpoint_id": "RAHGARD-CP-2026-12-05-G2A",
+  "repository": "AiDev168/Ai_Tourism",
+  "code": {
+    "sha": "0065497182c3cfb3adfe3f948cea18cd9ad359da",
+    "stable_branch": "stable/rahgard-g2a-20261202",
+    "checkpoint_branch": "checkpoint/rahgard-2026-12-05-g2a",
+    "preserved_development_sha": "f309f55af24df206f4ce51772f7f629b4e6aecc8",
+    "development_status": "SUSPENDED"
+  },
+  "target": {
+    "platform": "Ubuntu 22.04 LTS x86_64",
+    "deployment_root": "/opt/rahgard-staging",
+    "status": "LOCAL_STABLE_SERVER_READY_PRIVATE_REPORTED",
+    "database": {
+      "name": "rahgard_pilot_vps_staging",
+      "major_version": 17,
+      "ledger_count": 30,
+      "ledger_head": "0031_mixed_itinerary_provenance",
+      "permanent_volume": true,
+      "persistence_after_container_recreation": "PASS_REPORTED",
+      "critical_counts_extensions_rls_private_auth": "PASS_REPORTED"
+    },
+    "images": {
+      "postgresql": {
+        "tag": "rahgard-postgres:17-postgis36-vector087",
+        "id": "sha256:a30c041297b2306a8bb79cc6ed737f16bfca3078a3024324bb8115b302e83535",
+        "source": "VPS export; match reported by operator"
+      },
+      "api_web": {
+        "source": "GitHub Actions",
+        "run_id": 46836278287,
+        "artifact_id": 15582231883,
+        "artifact_sha256": "ce7e2de7a5bce44c88383451dee5d2ec664be0420150afbad13c449f50ef5d98",
+        "release_sha": "0065497182c3cfb3adfe3f948cea18cd9ad359da",
+        "checks": "PASS_REPORTED",
+        "individual_image_ids": "NOT_SUPPLIED_IN_OWNER_REPORT"
+      }
+    },
+    "web_bind": "127.0.0.1:18080",
+    "api_web_health": "PASS_REPORTED",
+    "mfa_provider_material_access": "PASS_REPORTED",
+    "interactive_owner_login_mfa": "NOT_RUN",
+    "actual_provider_inference": "NOT_RUN",
+    "public_cutover": "NOT_RUN"
+  },
+  "rescue": {
+    "fresh_db_backup_sha_hmac": "PASS_REPORTED",
+    "historical_backup_count": 29,
+    "independent_storage_copy": "NOT_CONFIRMED",
+    "source_writes_frozen": false,
+    "point_in_time": "fresh rescue reported 2026-12-07; exact timestamp in local restoration report",
+    "ledger_discrepancy": "RESOLVED_SOURCE_READ_ONLY_30"
+  },
+  "evidence_scope": "Owner-provided Codex reports; Git refs verified independently; target runtime not directly accessible to ChatGPT. See protected local restoration report for exact image IDs, volume, backup timestamp and detailed checks; do not commit secrets or user data.",
+  "next_gate": "PRIVATE_BROWSER_OWNER_LOGIN_MFA; preserve secure HTTPS; no public routing before owner authorization; reconcile later VPS writes if source is available."
+}
