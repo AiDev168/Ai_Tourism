@@ -149,7 +149,7 @@ if [[ "$mfa_status" == mfa_enabled ]]; then
   docker run --rm --user 0 --network none \
     --mount "type=bind,src=$runtime_dir/admin-secrets,dst=/source,readonly" \
     --mount "type=volume,src=$admin_volume,dst=/target" \
-    --entrypoint sh "$image" -ceu "cp /source/platform_admin_mfa_encryption_key_hex /target/; cp /source/platform_admin_recovery_pepper /target/; chmod 0400 /target/*; chown -R $app_uid:$app_gid /target"
+    --entrypoint sh "$image" -ceu "cp /source/platform_admin_mfa_encryption_key_hex /target/; cp /source/platform_admin_recovery_pepper /target/; chmod 0400 /target/*; chmod 0700 /target; chown -R $app_uid:$app_gid /target"
 fi
 if [[ "$provider_status" == true ]]; then
   [[ -z "$(docker volume ls -q --filter "name=^${keyring_volume}$")" ]] || { echo 'Restore provider-keyring volume name already exists.' >&2; exit 2; }
