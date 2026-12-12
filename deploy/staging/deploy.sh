@@ -3,7 +3,11 @@ set -Eeuo pipefail
 umask 077
 root=/opt/rahgard-staging
 sha="${1:-}"
-[[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo 'Usage: deploy.sh <tested-commit-sha>' >&2; exit 2; }
+[[ "$sha" =~ ^[0-9a-f]{40}$ && $# -le 2 && "${2:-}" =~ ^(--prebuilt-only)?$ ]] || {
+  echo 'Usage: deploy.sh <tested-commit-sha> [--prebuilt-only]' >&2; exit 2;
+}
+schema_helper="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)/scripts/ops/verify_rahgard_release_ledger.py"
+[[ -f "$schema_helper" && ! -L "$schema_helper" ]] || { echo "Missing ledger verifier." >&2; exit 2; }
 release="$root/releases/$sha"
 test "$(cat "$release/RELEASE_COMMIT")" = "$sha"
 env_file="${RAHGARD_DEPLOY_ENV_FILE:-$root/.env}"
@@ -14,6 +18,7 @@ env_file="${RAHGARD_DEPLOY_ENV_FILE:-$root/.env}"
 build_images=$(sed -n 's/^RAHGARD_BUILD_IMAGES=//p' "$env_file" | tail -1)
 build_images="${build_images:-true}"
 build_images="${build_images%$'\r'}"
+[[ "${2:-}" != --prebuilt-only ]] || build_images=false
 state="$root/state"
 [[ -f "$state/database-initialization-complete" ]] || {
   echo 'The isolated database is not initialized; deploy will not initialize or recreate it.' >&2; exit 2;
@@ -48,6 +53,17 @@ else
   exit 2
 fi
 
+# A previous application may be schema-incompatible after an additive
+# migration (0032 changes the meaning of AI supplemental stop provenance).
+ledger_json=$(docker exec "$db_id" psql -XqAt -v ON_ERROR_STOP=1 \
+  -U ai_tourism_owner -d rahgard_pilot_vps_staging -c \
+  "SELECT COALESCE(json_agg(json_build_object('migration_id',migration_id,'sha256',rtrim(sha256)) ORDER BY migration_id),'[]'::json)::text FROM system.schema_migrations")
+printf '%s\n' "$ledger_json" | python3 "$schema_helper" "$release"
+previous_schema_compatible=false
+if printf '%s\n' "$ledger_json" | python3 "$schema_helper" "$previous" >/dev/null 2>&1; then
+  previous_schema_compatible=true
+fi
+
 set_release_sha() {
   local value="$1"
   [[ "$value" =~ ^[0-9a-f]{40}$ ]]
@@ -64,11 +80,16 @@ next="$root/.current-$sha"
 rollback() {
   local status=$?
   if (( status != 0 )); then
-    echo 'Release health failed; reverting application symlink and retaining the database volume.' >&2
+    if [[ "$previous_schema_compatible" != true ]]; then
+      echo 'Release health failed; previous release is schema-incompatible. Stopping application writers; forward recovery required. Database retained.' >&2
+      RAHGARD_RELEASE_SHA="$sha" "${compose[@]}" stop api web || echo 'Application stop failed; operator intervention required.' >&2
+      exit "$status"
+    fi
+    echo 'Release health failed; reverting to schema-compatible previous application and retaining the database volume.' >&2
     if [[ -n "$previous" ]]; then
       set_release_sha "$previous_sha"
       ln -s "$previous" "$next"; mv -Tf "$next" "$root/current"
-      "${previous_compose[@]}" up -d --no-build --no-deps api web || true
+      RAHGARD_RELEASE_SHA="$previous_sha" "${previous_compose[@]}" up -d --no-build --no-deps api web || true
       [[ "$(docker inspect -f '{{.State.Running}}' "$db_id" 2>/dev/null || true)" == true ]] || echo 'Database container identity changed; investigate before writes.' >&2
     else
       rm -f "$root/current"
@@ -111,7 +132,7 @@ ln -s "$release" "$next"
 mv -Tf "$next" "$root/current"
 trap rollback EXIT
 docker exec "$db_id" pg_isready -U ai_tourism_owner -d rahgard_pilot_vps_staging >/dev/null
-"${compose[@]}" up -d --no-deps --no-build api web
+RAHGARD_RELEASE_SHA="$sha" "${compose[@]}" up -d --no-deps --no-build api web
 api_id=$("${compose[@]}" ps -q api); web_id=$("${compose[@]}" ps -q web)
 [[ -n "$api_id" && -n "$web_id" ]]
 for _ in $(seq 1 60); do
