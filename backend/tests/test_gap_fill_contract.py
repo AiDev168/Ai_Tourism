@@ -172,3 +172,84 @@ def test_catalogue_outage_and_missing_owner_are_distinct(monkeypatch):
 
     with pytest.raises(TravelerNotFound):
         traveler._gap_fill_current_state(object(), MissingRepo(), user_id, itinerary_id)
+
+def test_gap_fill_forwards_reviewed_constraints_and_filters_known_names(monkeypatch):
+    from app.modules.integrations.chat_adapter import ChatReply, GapFillCandidate, GapFillDaySuggestions
+
+    user_id, itinerary_id, repository, outcome, by_id, current_ids = _eligibility_fixtures(
+        day_count=20, occupied=(1,),
+    )
+    # Exact profile shape produced by the real traveler UI.
+    profile = {"destinations": ["Shiraz"], "constraints": ["No steep climbs"],
+               "weather_preferences": ["mild"], "soft_preferences": ["gardens"],
+               "requirement_consent": {"field_decisions": {"budget": "advisory"}}}
+    trip = {"trip_id": uuid4(), "locale": "fa-IR", "version": 7,
+            "confirmed_requirements": profile}
+    existing = {"revision": 4, "recommendation_request_id": uuid4(), "stops": [],
+                "supplemental_stops": [{"day_number": 1, "name": "Existing stop"}]}
+    destination = by_id["dest-1"]
+    destination.localized_names = {"en-US": "Published garden"}
+    destination.aliases = [SimpleNamespace(value="Known alias")]
+    attempt = uuid4()
+    captured = {}
+    repository.reserve_gap_fill_attempt = lambda **kwargs: attempt
+    repository.create_gap_fill_proposal = lambda **kwargs: (
+        captured.update(kwargs) or {"proposal_id": uuid4(), "generated_at": "2026-12-01",
+                                    "expires_at": "2026-12-01", "status": "pending"}
+    )
+    monkeypatch.setattr(traveler, "_gap_fill_fingerprint", lambda *_args: "a" * 64)
+    monkeypatch.setattr(traveler, "_gap_fill_current_state", lambda *_args: (
+        existing, trip, outcome, by_id, current_ids, {}, list(range(2, 21))
+    ))
+
+    def item(name):
+        return GapFillCandidate(name=name, fit_explanation="May suit the trip",
+                                suggested_activity="Consider a visit")
+
+    class Runtime:
+        async def invoke_active_attributed(self, request):
+            import json
+            context = json.loads(request.gap_fill_context)
+            assert request.gap_fill_days == list(range(2, 17))
+            assert context["confirmed_trip_requirements"] == profile
+            assert context["existing_supplemental_stops"] == [{"day_number": 1, "name": "Existing stop"}]
+            days = [GapFillDaySuggestions(day_number=day, alternatives=(
+                [item("Known alias"), item("New suggestion")] if day == 2 else []
+            )) for day in request.gap_fill_days]
+            return ChatReply(reply="Ready", gap_fill_suggestions=days), {
+                "profile_id": uuid4(), "revision_id": uuid4(), "generation": 1,
+            }
+
+    result = asyncio.run(traveler.create_gap_fill_proposal(
+        itinerary_id=itinerary_id, response=Response(), principal=Principal(user_id, uuid4()),
+        _csrf=None, repository=repository, settings=object(), managed_route=True,
+        runtime_factory=lambda _settings: Runtime(),
+    ))
+    assert isinstance(result, dict)
+    assert [row["day_number"] for row in captured["candidates"]] == list(range(2, 17))
+    assert [item["name"] for item in captured["candidates"][0]["alternatives"]] == ["New suggestion"]
+
+
+def test_gap_fill_missing_structured_reply_is_not_a_valid_empty_proposal(monkeypatch):
+    user_id, itinerary_id, repository, outcome, by_id, current_ids = _eligibility_fixtures()
+    monkeypatch.setattr(traveler, "_gap_fill_current_state", lambda *_args: (
+        {"stops": [], "supplemental_stops": []}, {"locale": "en-US"}, outcome,
+        by_id, current_ids, {}, [2],
+    ))
+    repository.reserve_gap_fill_attempt = lambda **kwargs: uuid4()
+    outcomes = []
+    repository.finish_gap_fill_attempt = lambda **kwargs: outcomes.append(kwargs["outcome"])
+
+    class Runtime:
+        async def invoke_active_attributed(self, _request):
+            return SimpleNamespace(gap_fill_suggestions=None), {}
+
+    result = asyncio.run(traveler.create_gap_fill_proposal(
+        itinerary_id=itinerary_id, response=Response(), principal=Principal(user_id, uuid4()),
+        _csrf=None, repository=repository, settings=object(), managed_route=True,
+        runtime_factory=lambda _settings: Runtime(),
+    ))
+    assert result.status_code == 503
+    assert b"gap_fill_unavailable" in result.body
+    assert outcomes == ["failed"]
+

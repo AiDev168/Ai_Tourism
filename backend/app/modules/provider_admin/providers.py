@@ -23,6 +23,11 @@ from app.modules.integrations.chat_adapter import (
     ChatReply,
     ChatRequest,
     InvalidChatContract,
+    _gap_fill_request_context,
+    _gap_fill_response_format,
+    _gap_fill_system_prompt,
+    _gap_fill_token_budget,
+    _parse_gap_fill_output,
     _lm_studio_chat_response_format,
     _lm_studio_itinerary_response_format,
     _parse_provider_content,
@@ -395,15 +400,21 @@ class OpenAiCompatibleProviderAdapter:
 
     async def _invoke_chat(self, request: ChatRequest) -> ChatReply:
         itinerary_days = request.provisional_itinerary_days
+        gap_days = request.gap_fill_days
         system_prompt = (
+            _gap_fill_system_prompt() if gap_days is not None else
             _provisional_itinerary_system_prompt(itinerary_days)
             if itinerary_days is not None
             else f"{_TRAVELER_CHAT_SYSTEM_PROMPT}\nRequested locale: {request.locale}."
         )
         messages = [{"role": "system", "content": system_prompt}]
-        if itinerary_days is None:
+        if itinerary_days is None and gap_days is None:
             messages.extend({"role": item.role, "content": item.content} for item in request.history)
-        if itinerary_days is None:
+        if gap_days is not None:
+            messages.append({"role": "user", "content": json.dumps(
+                _gap_fill_request_context(request), ensure_ascii=False,
+            )})
+        elif itinerary_days is None:
             context = {
                 "traveler_timezone": request.traveler_timezone,
                 "traveler_reference_date": (
@@ -428,7 +439,9 @@ class OpenAiCompatibleProviderAdapter:
                 }, ensure_ascii=False),
             })
         base_token_budget = min(self.config.max_tokens, 4096)
-        if itinerary_days is not None:
+        if gap_days is not None:
+            base_token_budget = _gap_fill_token_budget(gap_days, base_token_budget)
+        elif itinerary_days is not None:
             # A short-chat token budget is insufficient for a strict day list.
             # Keep generation bounded and leave ordinary turns unchanged.
             base_token_budget = min(4096, max(base_token_budget, 1800, 260 + 180 * itinerary_days))
@@ -451,6 +464,7 @@ class OpenAiCompatibleProviderAdapter:
         )
         if structured_schema_supported:
             body["response_format"] = (
+                _gap_fill_response_format(gap_days) if gap_days is not None else
                 _lm_studio_itinerary_response_format(request.provisional_itinerary_days)
                 if request.provisional_itinerary_days is not None
                 else _lm_studio_chat_response_format()
@@ -461,7 +475,14 @@ class OpenAiCompatibleProviderAdapter:
             for attempt in range(attempts):
                 attempt_body = dict(body)
                 if attempt:
-                    if itinerary_days is not None:
+                    if gap_days is not None:
+                        attempt_body["max_tokens"] = min(4096, max(2400, int(body["max_tokens"]) * 2))
+                        repair_instruction = (
+                            "Regenerate the complete gap-fill JSON: every requested empty day in order, "
+                            "zero to two distinct alternatives, exactly the specified fields. "
+                            "Do not invent sources, operational facts or filler suggestions."
+                        )
+                    elif itinerary_days is not None:
                         attempt_body["max_tokens"] = min(4096, max(2400, int(body["max_tokens"]) * 2))
                         repair_instruction = (
                             "Regenerate the complete itinerary as one JSON object. The previous "
@@ -482,10 +503,13 @@ class OpenAiCompatibleProviderAdapter:
                 try:
                     content = self._chat_text(response_body)
                 except ProviderCompletionTruncated:
-                    if itinerary_days is not None and attempt == 0:
+                    if (itinerary_days is not None or gap_days is not None) and attempt == 0:
                         continue
                     raise
                 try:
+                    if gap_days is not None:
+                        return ChatReply(reply="Gap-fill suggestions prepared for review.",
+                                         gap_fill_suggestions=_parse_gap_fill_output(content, gap_days))
                     return _parse_provider_content(
                         content,
                         locale=request.locale,

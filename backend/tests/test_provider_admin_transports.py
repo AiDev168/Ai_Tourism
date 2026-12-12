@@ -696,3 +696,100 @@ def test_remote_resolution_rejects_unapproved_host_before_dns(monkeypatch):
     monkeypatch.setattr(providers.socket, "getaddrinfo", lambda *_a, **_k: pytest.fail("DNS must not run"))
     with pytest.raises(ProviderConfigurationError):
         _resolve_approved_public_addresses("internal.example")
+
+@pytest.mark.parametrize(("kind", "url", "structured"), [
+    ("lm_studio", "http://127.0.0.1:1234/v1", True),
+    ("openai_compatible", "https://llm.hinaa.ir/v1", True),
+    ("openai_compatible", "https://api.gapgpt.app/v1", False),
+])
+def test_managed_gap_fill_uses_actual_gap_contract_and_context(kind, url, structured):
+    calls = []
+    days = [{"day_number": 2, "alternatives": [{
+        "name": "Suggested garden", "city_or_area": "Shiraz",
+        "fit_explanation": "May suit garden interests.",
+        "suggested_activity": "Consider a garden walk.",
+        "approximate_visit_minutes": None,
+    }]}, {"day_number": 4, "alternatives": []}]
+
+    async def respond(request):
+        calls.append(json.loads(request.content))
+        return httpx.Response(200, json={"choices": [{
+            "finish_reason": "stop", "message": {"content": json.dumps({"days": days})},
+        }]})
+
+    provider = OpenAiCompatibleProviderAdapter(
+        config(kind, url, "test-model", None if kind == "lm_studio" else "test-secret"),
+        transport=httpx.MockTransport(respond),
+    )
+    result = asyncio.run(provider.invoke(ChatRequest(
+        locale="fa-IR", text="explicit gap-fill request", gap_fill_days=[2, 4],
+        gap_fill_context=json.dumps({"confirmed_trip_requirements": {
+            "destinations": ["Shiraz"], "constraints": ["No steep climbs"],
+        }, "existing_published_stops": [{"day_number": 1, "name": "Existing stop"}]}),
+    )))
+    assert len(calls) == 1
+    assert len(calls[0]["messages"]) == 2
+    sent = json.loads(calls[0]["messages"][1]["content"])
+    assert sent["locale"] == "fa-IR"
+    assert sent["empty_day_numbers"] == [2, 4]
+    assert sent["confirmed_trip_requirements"]["constraints"] == ["No steep climbs"]
+    assert sent["existing_published_stops"][0]["name"] == "Existing stop"
+    assert ("response_format" in calls[0]) is structured
+    if structured:
+        schema = calls[0]["response_format"]["json_schema"]
+        assert schema["name"] == "rahgard_gap_fill_proposal"
+        assert set(schema["schema"]["properties"]) == {"days"}
+    assert calls[0]["max_tokens"] <= 4096
+    assert [day.day_number for day in result.gap_fill_suggestions] == [2, 4]
+    assert result.gap_fill_suggestions[0].alternatives[0].name == "Suggested garden"
+    assert not result.gap_fill_suggestions[1].alternatives
+
+
+@pytest.mark.parametrize("bad_response", ["intake", "wrong_day", "truncated"])
+def test_managed_gap_fill_regenerates_once_and_preserves_contract(bad_response):
+    calls = []
+    async def respond(request):
+        calls.append(json.loads(request.content))
+        content = {"days": [{"day_number": 7, "alternatives": []}]}
+        finish = "stop"
+        if len(calls) == 1:
+            if bad_response == "intake":
+                content = {"reply": "Clarify destination", "requirements": {}}
+            elif bad_response == "wrong_day":
+                content = {"days": [{"day_number": 8, "alternatives": []}]}
+            else:
+                finish = "length"
+        return httpx.Response(200, json={"choices": [{
+            "finish_reason": finish, "message": {"content": json.dumps(content)},
+        }]})
+    provider = OpenAiCompatibleProviderAdapter(
+        config("openai_compatible", "https://llm.hinaa.ir/v1", "test-model", "test-secret"),
+        transport=httpx.MockTransport(respond),
+    )
+    result = asyncio.run(provider.invoke(ChatRequest(
+        locale="en-US", text="explicit request", gap_fill_days=[7],
+        gap_fill_context='{"confirmed_trip_requirements":{"destinations":["Shiraz"]}}',
+    )))
+    assert len(calls) == 2
+    assert calls[0]["response_format"] == calls[1]["response_format"]
+    assert "gap-fill JSON" in calls[1]["messages"][-1]["content"]
+    assert calls[0]["max_tokens"] <= calls[1]["max_tokens"] <= 4096
+    assert result.gap_fill_suggestions[0].day_number == 7
+    assert result.gap_fill_suggestions[0].alternatives == []
+
+
+def test_managed_gap_fill_rejects_repeated_wrong_contract():
+    calls = []
+    async def respond(request):
+        calls.append(json.loads(request.content))
+        return httpx.Response(200, json={"choices": [{
+            "finish_reason": "stop", "message": {"content": '{"reply":"Ready","requirements":{}}'},
+        }]})
+    provider = OpenAiCompatibleProviderAdapter(config(), transport=httpx.MockTransport(respond))
+    with pytest.raises(AiCapabilityUnavailable):
+        asyncio.run(provider.invoke(ChatRequest(
+            locale="en-US", text="explicit request", gap_fill_days=[7],
+            gap_fill_context='{"confirmed_trip_requirements":{"destinations":["Shiraz"]}}',
+        )))
+    assert len(calls) == 2
+

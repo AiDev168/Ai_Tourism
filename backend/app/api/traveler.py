@@ -1102,15 +1102,16 @@ async def create_gap_fill_proposal(
         )
         if not managed_route:
             return _error(503, "managed_chat_unavailable")
-        attempt_id = repository.reserve_gap_fill_attempt(user_id=principal.user_id, itinerary_id=itinerary_id)
-        if attempt_id is None:
-            return _error(429, "gap_fill_rate_limited")
-        failure_phase = "runtime_construction"
+        # One bounded batch; longer trips retain their remaining empty days.
+        empty_days = empty_days[:15]
+        failure_phase = "context_validation"
         profile = trip.get("confirmed_requirements") or {}
         profile_fields = {key: profile.get(key) for key in (
             "origin", "destination", "destinations", "duration_days", "travel_dates",
             "traveler_count", "budget", "interests", "interest", "hard_constraints",
-            "hard_constraint", "accessibility", "travel_difficulty", "weather_preference", "local_cuisine",
+            "hard_constraint", "constraints", "accessibility", "travel_difficulty",
+            "weather_preference", "weather_preferences", "soft_preference", "soft_preferences",
+            "budget_text", "travel_start", "travel_end", "local_cuisine", "requirement_consent",
         ) if profile.get(key) is not None}
         canonical_context = [
             {"day_number": stop["day_number"], "name": stop.get("source_snapshot", {}).get("canonical_name", "")}
@@ -1119,6 +1120,10 @@ async def create_gap_fill_proposal(
         context_payload = {
             "confirmed_trip_requirements": profile_fields,
             "existing_published_stops": canonical_context,
+            "existing_supplemental_stops": [
+                {"day_number": stop["day_number"], "name": stop["name"]}
+                for stop in existing.get("supplemental_stops", [])
+            ],
             "empty_day_numbers": empty_days,
             "catalogue_destinations": [
                 {"published_name": by_id[item.destination_id].canonical_name,
@@ -1127,26 +1132,54 @@ async def create_gap_fill_proposal(
             ][:30],
         }
         from app.modules.integrations.chat_adapter import ChatRequest
+        encoded_context = json.dumps(context_payload, ensure_ascii=False, separators=(",", ":"))
+        if len(encoded_context) > 6000:
+            # Never silently truncate confirmed constraints. This is a local
+            # contract rejection, not an unavailable provider or a billed attempt.
+            return _error(422, "gap_fill_context_too_large")
+        request = ChatRequest(
+            locale=trip["locale"], text="Traveler explicitly requested AI completion of empty itinerary days.",
+            gap_fill_days=empty_days, gap_fill_context=encoded_context,
+        )
+        attempt_id = repository.reserve_gap_fill_attempt(user_id=principal.user_id, itinerary_id=itinerary_id)
+        if attempt_id is None:
+            return _error(429, "gap_fill_rate_limited")
+        failure_phase = "runtime_construction"
         runtime = runtime_factory(settings)
         failure_phase = "provider_invoke"
-        reply, route = await runtime.invoke_active_attributed(ChatRequest(
-            locale=trip["locale"], text="Traveler explicitly requested AI completion of empty itinerary days.",
-            gap_fill_days=empty_days,
-            gap_fill_context=json.dumps(context_payload, ensure_ascii=False, separators=(",", ":")),
-        ))
-        suggestions = reply.gap_fill_suggestions or []
+        reply, route = await runtime.invoke_active_attributed(request)
+        suggestions = reply.gap_fill_suggestions
+        if suggestions is None or [day.day_number for day in suggestions] != empty_days:
+            raise ValueError("gap-fill response contract missing or mismatched")
         if not any(day.alternatives for day in suggestions):
             repository.finish_gap_fill_attempt(user_id=principal.user_id, attempt_id=attempt_id, outcome="failed")
             return _error(422, "no_useful_gap_fill_suggestions")
+        # Keep published and already saved names on their existing route.
+        # Exact normalized-name collision is not proof of identity, so do not
+        # promote or merge a model proposal into a catalogue record.
+        known_names = {normalize_alias(stop.get("name", ""))
+                       for stop in existing.get("supplemental_stops", [])}
+        known_names.update(normalize_alias(stop["name"]) for stop in canonical_context)
+        for destination in by_id.values():
+            known_names.add(normalize_alias(destination.canonical_name))
+            known_names.update(normalize_alias(name) for name in destination.localized_names.values() if name)
+            known_names.update(normalize_alias(alias.value) for alias in destination.aliases)
         candidates = []
         for day in suggestions:
             alternatives = []
             for item in day.alternatives:
+                name_key = normalize_alias(item.name)
+                if not name_key or name_key in known_names:
+                    continue
+                known_names.add(name_key)
                 candidate = item.model_dump(mode="json")
                 candidate.update({"candidate_id": str(uuid4()),
                                   "day_number": day.day_number})
                 alternatives.append(candidate)
             candidates.append({"day_number": day.day_number, "alternatives": alternatives})
+        if not any(day["alternatives"] for day in candidates):
+            repository.finish_gap_fill_attempt(user_id=principal.user_id, attempt_id=attempt_id, outcome="failed")
+            return _error(422, "no_useful_gap_fill_suggestions")
         fingerprint = _gap_fill_fingerprint(outcome, current_ids, trip["version"], by_id, evidence)
         failure_phase = "proposal_persistence"
         proposal = repository.create_gap_fill_proposal(
